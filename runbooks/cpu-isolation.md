@@ -307,6 +307,29 @@ python3 -B scripts/cpu-isolation-rebind.py \
 이전을 겹쳐 실행하지 마세요. 이 갱신을 끝냈다는 결과는 현재 커널의 증거예요. 다른 커널은
 격리된 환경에서 먼저 확인하고, 실제 부팅 뒤에는 설치된 도구의 `check`를 다시 실행하세요.
 
+### 외부 QEMU 예약 회수
+
+외부 QEMU를 모두 퇴역시킨 경우에는 별도 승인을 받아 `--reservation-retirement`로
+root 소유 0600의 canonical JSON 증거를 지정해요. 기존 정책에서 바꿀 값은
+`committed_vcpu` 하나이며 새 값은 `0`이에요. 실행 파일과 훅, 커널 정책, CPU 마스크와
+비율, unit 파일은 기존과 일치해야 해요.
+
+증거에는 schema 1과 현재 `node`, `boot_id`, UTC `observed_at_utc`, 고정된 운영 DB
+인벤토리의 `db_inventory_sha256`, 현재 `managed_qemu_vmids`, 퇴역한 VM의 `retired`
+목록을 담아요. 운영 DB 인벤토리는 해당 노드에 등록된 비삭제 VM을 기준으로 만들고,
+중지된 VM도 목록에 포함해요. 퇴역 항목마다 `vmid`, 기존 예약에 포함된 `vcpu`,
+보호된 근거의 `evidence_sha256`을 확인해요. 권한 문서에는 증거 원본의
+`reservation_retirement_sha256`을 더해 기존 설치와 후보 정책에 함께 묶어요.
+
+실행기는 15분 이내의 증거를 사용하고, 실제 비템플릿 QEMU 전체가 승인된 등록 목록과
+같고 퇴역 VMID가 클러스터 인벤토리와 로컬 `local-lvm` 볼륨에 남아 있지 않은지 확인해요.
+퇴역 vCPU 합계가 기존 예약과 일치할 때만 같은 학생 CPU 집합에서 그만큼 가용 vCPU를
+다시 계산해요. 시도 폴더에 원본 증거, 이전 파일과 후보, 실행 전후 결과를 보존해요.
+`rebind-complete.json`에는 증거 해시와 검증된 `allocatable_vcpu`를 기록해요. 배치 DB의
+CPU 한도 반영은 기존 메모리와 디스크 한도를 보존하는 별도 작업이에요.
+
+### 중단된 시도 복구
+
 시도가 중간에 끊겼다면 같은 부팅에서 정확한 보호 경로로만 복구해요.
 
 ```bash
