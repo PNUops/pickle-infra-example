@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Meaningful offline refusal tests for whole-SMT boundaries and start gates."""
 import copy
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -8,7 +9,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
 import cpu_isolation as c
@@ -396,6 +397,7 @@ class CpuIsolationTests(unittest.TestCase):
             for pid,comm,group in ((17,'kvm','/qemu.slice/100001.scope'),(23,'vhost-17','/system.slice')):
                 base=proc/str(pid);task=base/'task'/str(pid);task.mkdir(parents=True)
                 (base/'stat').write_text(str(pid)+' (fixture) '+' '.join(['S']+['0']*18+['8192']))
+                (base/'cgroup').write_text('0::'+group+'\n')
                 (task/'comm').write_text(comm+'\n');(task/'cgroup').write_text('0::'+group+'\n')
             def path(value):
                 text=str(value)
@@ -406,12 +408,132 @@ class CpuIsolationTests(unittest.TestCase):
             with patch.object(c,'CG',cg),patch.object(c,'Path',side_effect=path), \
                  patch.object(c.os,'readlink',side_effect=executable), \
                  patch.object(c.os,'sched_getaffinity',return_value={6,18},create=True):
-                with self.assertRaisesRegex(c.IsolationError,'vhost helper'): c.qemu_inventory()
+                with self.assertRaisesRegex(c.IsolationError, 'vhost helper') as forbidden:
+                    c.qemu_inventory()
+                self.assertNotIsInstance(forbidden.exception, c.CensusChanged)
                 (proc/'23/task/23/comm').write_text('fixture-host\n')
                 result=c.qemu_inventory()
                 self.assertEqual(result['threads'][0]['allowed_cpus'],'6,18')
+                selected_birth = iter((8192, 8193))
+                with patch.object(c, 'proc_start', side_effect=lambda tid: next(selected_birth) if tid == 17 else 8192):
+                    with self.assertRaisesRegex(c.CensusChanged, 'identity changed'):
+                        c.qemu_inventory()
+                (proc/'17/cgroup').write_text('0::/system.slice\n')
+                with self.assertRaisesRegex(c.IsolationError, 'QEMU process is outside') as forbidden:
+                    c.qemu_inventory()
+                self.assertNotIsInstance(forbidden.exception, c.CensusChanged)
+                (proc/'17/cgroup').unlink()
+                with self.assertRaisesRegex(c.CensusChanged, 'process disappeared'):
+                    c.qemu_inventory()
+                (proc/'17/cgroup').write_text('0::/qemu.slice/100001.scope\n')
                 (proc/'17/task/17/comm').unlink()
-                with self.assertRaisesRegex(c.IsolationError,'disappeared'): c.qemu_inventory()
+                with self.assertRaisesRegex(c.CensusChanged, 'thread disappeared'):
+                    c.qemu_inventory()
+                with patch.object(c.os, 'readlink', side_effect=PermissionError):
+                    with self.assertRaises(PermissionError):
+                        c.qemu_inventory()
+
+    def test_scope_census_distinguishes_membership_change_from_stable_scan_mismatch(self):
+        empty_proc = Mock()
+        empty_proc.iterdir.return_value = []
+        intervals = (({100001}, {17: 100001}), ({100001}, {17: 100001, 18: 100001}))
+        with patch.object(c, 'Path', return_value=empty_proc), \
+             patch.object(c, 'qemu_scope_census', side_effect=intervals):
+            with self.assertRaisesRegex(c.CensusChanged, 'membership changed'):
+                c.qemu_inventory()
+        stable = ({100001}, {17: 100001})
+        with patch.object(c, 'Path', return_value=empty_proc), \
+             patch.object(c, 'qemu_scope_census', return_value=stable):
+            with self.assertRaisesRegex(c.IsolationError, 'Stable native') as mismatch:
+                c.qemu_inventory()
+        self.assertNotIsInstance(mismatch.exception, c.CensusChanged)
+
+    def test_missing_static_scope_control_and_permission_error_are_hard_failures(self):
+        with tempfile.TemporaryDirectory() as folder:
+            scope = Path(folder) / 'qemu.slice/100001.scope'
+            scope.mkdir(parents=True)
+            with patch.object(c, 'CG', Path(folder)):
+                with self.assertRaises(FileNotFoundError):
+                    c.qemu_scope_census()
+                with patch.object(c, 'read', side_effect=PermissionError):
+                    with self.assertRaises(PermissionError):
+                        c.qemu_scope_census()
+
+    @contextmanager
+    def boot_fixture(self, samples, *, apply_error=None):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            nonce = 'a' * 32
+            previous = root / f'backups/pickle-cpu-isolation-{nonce}'
+            previous.mkdir(parents=True)
+            (previous / 'installation-complete.json').touch()
+            (root / 'lib').mkdir()
+            native_path = lambda value: root / Path(value).name if value in ('/var/backups', '/var/lib') else Path(value)
+            def read(path, *, protected=False):
+                return b'fixture' if protected else Path(path).read_bytes()
+            with patch.multiple(c, Path=Mock(side_effect=native_path), read=Mock(side_effect=read),
+                    approval=Mock(return_value={'nonce': nonce, 'authority_sha256': 'b' * 64}),
+                    installed_custody=Mock(return_value=False), observe=Mock(side_effect=samples),
+                    trusted_directory=Mock(), validate_observation=Mock(), verify=Mock(return_value={'verified': True}),
+                    apply_parents=Mock(side_effect=apply_error)), patch.object(c.time, 'sleep') as pause:
+                yield root / 'lib/pickle-cpu-isolation-boot-fixture-boot', pause
+
+    def test_boot_retries_each_read_only_phase_around_one_apply(self):
+        before = {'boot_id': 'fixture-boot', 'report': 'before'}
+        after = {**before, 'report': 'after'}
+        changed = c.CensusChanged('fixture instability')
+        with self.boot_fixture([changed, changed, before, changed, changed, after]) as (attempt, pause):
+            self.assertEqual(c.boot_apply(policy()), {'verified': True})
+            self.assertEqual(c.observe.call_count, 6)
+            self.assertEqual(pause.call_count, 4)
+            c.apply_parents.assert_called_once()
+            self.assertEqual((attempt / 'before.json').read_bytes(), c.canonical(before))
+            self.assertEqual((attempt / 'after.json').read_bytes(), c.canonical(after))
+            self.assertFalse((attempt / 'incomplete.json').exists())
+
+    def test_boot_census_exhaustion_before_apply_writes_no_attempt(self):
+        changed = c.CensusChanged('fixture instability')
+        with self.boot_fixture([changed] * 3) as (attempt, pause):
+            with self.assertRaises(c.CensusChanged):
+                c.boot_apply(policy())
+            self.assertEqual(c.observe.call_count, 3)
+            self.assertEqual(pause.call_count, 2)
+            c.apply_parents.assert_not_called()
+            self.assertFalse(attempt.exists())
+
+    def test_boot_post_apply_exhaustion_records_incomplete_and_fences_replay(self):
+        before = {'boot_id': 'fixture-boot'}
+        changed = c.CensusChanged('fixture instability')
+        with self.boot_fixture([before, changed, changed, changed, before]) as (attempt, pause):
+            with self.assertRaises(c.CensusChanged):
+                c.boot_apply(policy())
+            self.assertEqual(pause.call_count, 2)
+            incomplete = (attempt / 'incomplete.json').read_bytes()
+            self.assertEqual(json.loads(incomplete)['failure_reason'], 'census_unstable')
+            self.assertFalse(json.loads(incomplete)['automatic_replay_permitted'])
+            with self.assertRaises(FileExistsError):
+                c.boot_apply(policy())
+            c.apply_parents.assert_called_once()
+            self.assertEqual((attempt / 'incomplete.json').read_bytes(), incomplete)
+            self.assertFalse((attempt / 'complete.json').exists())
+
+    def test_boot_does_not_retry_hard_observation_errors_or_failed_apply(self):
+        before = {'boot_id': 'fixture-boot'}
+        error = c.IsolationError('fixture hard failure')
+        for samples, apply_error, applies in (([error], None, 0), ([before, error], None, 1),
+                                             ([before], error, 1)):
+            with self.subTest(samples=samples, apply_error=apply_error), \
+                 self.boot_fixture(samples, apply_error=apply_error) as (attempt, pause):
+                with self.assertRaisesRegex(c.IsolationError, 'hard failure'):
+                    c.boot_apply(policy())
+                self.assertEqual(c.observe.call_count, len(samples))
+                self.assertEqual(c.apply_parents.call_count, applies)
+                pause.assert_not_called()
+                if applies:
+                    incomplete = json.loads((attempt / 'incomplete.json').read_bytes())
+                    self.assertEqual(incomplete['failure_reason'], 'precondition_failed')
+                else:
+                    self.assertFalse(attempt.exists())
 
     def test_completed_profile_survives_window_expiry_but_initial_boot_does_not(self):
         config=policy();program=b'closed fixture program'
