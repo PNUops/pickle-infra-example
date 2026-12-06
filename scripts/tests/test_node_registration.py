@@ -17,6 +17,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts/lib'))
 from node_registration import Config, RegistrationError, Runner, apply_sql, capacity, collect, config_document, preview, register, snapshot_sql, utc_now, validate_capacity_document, validate_report
+import node_cpu_registration as retirement
 
 CONFIG = Config.from_dict(json.loads((ROOT / 'examples/node-registration.json').read_text()))
 PUBLIC_ID = 'ea9b79b8-cb30-4ee0-b3c2-b05a1a65b8c0'
@@ -297,6 +298,126 @@ class NodeRegistrationTests(unittest.TestCase):
         self.assertNotRegex(statements[0], r'(?i)\b(insert|update|delete|nextval)\b')
 
 
+def retirement_fixture():
+    now = utc_now()
+    timestamp = (now - timedelta(seconds=2)).isoformat()
+    cfg = replace(CONFIG, existing_public_id=PUBLIC_ID, reserve_cpu_threads=12,
+                  cpu_allocation_ratio=2, committed_vcpu=0)
+    before = snapshot(cfg, existing=True)
+    del before['pool'], before['allocated_memory_mb'], before['allocated_vcpu'], before['allocated_disk_gb']
+    before.update(busy=False, open_handoffs=0, managed=[{'vmid': 101, 'vcpu': 2, 'status': 'RUNNING'}])
+    old_cfg = replace(cfg, committed_vcpu=5)
+    old_capacity = capacity({'cpu_threads': 24, 'memory_mb': 65536, 'disk_gb': 1024}, old_cfg,
+                            (now - timedelta(days=20)).isoformat())
+    node = before['node']
+    node.update(cpu_threads=24, updated_at='2026-11-02T00:00:00+00:00')
+    node['labels'].update(placement_capacity=old_capacity, node_registration={'cluster': cfg.cluster})
+    db = {'format': retirement.STAMP, 'observed_at_utc': timestamp, 'managed_qemu_vmids': [101], 'snapshot': before}
+    boot = 'f49b7688-df8c-4854-9e8f-7916b6f51920'
+    head = {'node': cfg.node, 'boot_id': boot}
+    witness = {**head, 'schema_version': 1, 'observed_at_utc': timestamp,
+               'db_inventory_sha256': retirement.digest(retirement.canonical(db)), 'managed_qemu_vmids': [101],
+               'retired': [{'vmid': 102, 'vcpu': 5, 'evidence_sha256': 'd' * 64}]}
+    policy_before = retirement.canonical({'node': cfg.node, 'committed_vcpu': 5})
+    policy_after = retirement.canonical({'node': cfg.node, 'committed_vcpu': 0})
+    old = {name: 'a' * 64 for name in retirement.ASSETS}
+    old['policy'] = retirement.digest(policy_before)
+    new = {**old, 'policy': retirement.digest(policy_after)}
+    masks = {'host': '0,1,12,13', 'platform': '2-5,14-17', 'student': '6-11,18-23',
+             'platform_cts': {}, 'topology_sha256': 'e' * 64, 'reserved_cpu_threads': 12,
+             'allocation_ratio': 2, 'committed_vcpu': 5, 'allocatable_vcpu': 19}
+    old_report = {**head, 'observed_at_utc': timestamp, 'kernel': '7.0.14-15-pve',
+                  'guards': {'keep': True}, 'topology': list(range(24)), 'masks': masks,
+                  'guests': [{'kind': 'qemu', 'template': False, 'vmid': 101, 'status': 'running'}]}
+    new_report = {**old_report, 'masks': {**masks, 'committed_vcpu': 0, 'allocatable_vcpu': 24}}
+    raw = {'before.json': retirement.canonical(old_report), 'after.json': retirement.canonical(new_report),
+           'reservation-retirement.json': retirement.canonical(witness), 'rebind-prior/policy': policy_before,
+           'rebind-candidate/policy': policy_after}
+    witness_sha = retirement.digest(raw['reservation-retirement.json'])
+    raw['rebind-candidate/authority'] = retirement.canonical({'schema_version': 1,
+        'operation': 'installed-cpu-isolation-rebind', 'node': cfg.node, 'before': old,
+        'candidate': {key: new[key] for key in ('program', 'policy')}, 'reservation_retirement_sha256': witness_sha})
+    new['authority'] = retirement.digest(raw['rebind-candidate/authority'])
+    raw['rebind-candidate/approval'] = retirement.canonical({'node': cfg.node,
+        'authority_sha256': new['authority'], 'policy_sha256': new['policy'], 'program_sha256': new['program'],
+        'persistent_boot_reapply': True, 'user_approval_ref': 'operator-test', 'user_approval_sha256': 'b' * 64,
+        'window_start_utc': (now - timedelta(minutes=1)).isoformat(),
+        'window_end_utc': (now + timedelta(minutes=1)).isoformat()})
+    new['approval'] = retirement.digest(raw['rebind-candidate/approval'])
+    raw['rebind-intent.json'] = retirement.canonical({**head, 'old': old, 'new': new,
+        'reservation_retirement_sha256': witness_sha, 'unchanged_runtime_masks': True})
+    raw['rebind-complete.json'] = retirement.canonical({**head, 'candidate': new,
+        'reservation_retirement_sha256': witness_sha, 'actual_running_kernel': old_report['kernel'],
+        'allocatable_vcpu': 24, 'runtime_masks_verified': True})
+    proof = {**head, 'producer': 'pve-cpu-isolation-native-v1', 'observed_at_utc': timestamp,
+             'policy_sha256': new['policy'], 'authority_sha256': new['authority'], 'program_sha256': new['program'],
+             'observation_sha256': retirement.digest(raw['after.json']), 'masks': new_report['masks'],
+             'userland_masks_equal': True, 'known_qemu_and_templates_enrolled': True, 'host_or_guest_changed': False}
+    raw['installation-complete.json'] = retirement.canonical(proof)
+    raw['activation-complete.json'] = retirement.canonical(proof)
+    return cfg, db, raw, now
+
+
+class CpuRetirementTests(unittest.TestCase):
+    def test_only_two_cpu_leaves_change_including_unchanged_timestamps(self):
+        cfg, db, proof, now = retirement_fixture()
+        snapshot, desired = retirement.prove(cfg, retirement.canonical(db), proof, now)
+        old_capacity = db['snapshot']['node']['labels']['placement_capacity']
+        new_capacity = desired['labels']['placement_capacity']
+        self.assertEqual(new_capacity['cpu_policy']['committed_vcpu'], 0)
+        self.assertEqual(new_capacity['allocatable']['cpu_threads'], 24)
+        restored = json.loads(json.dumps(desired))
+        restored['labels']['placement_capacity']['cpu_policy']['committed_vcpu'] = old_capacity['cpu_policy']['committed_vcpu']
+        restored['labels']['placement_capacity']['allocatable']['cpu_threads'] = old_capacity['allocatable']['cpu_threads']
+        self.assertEqual(restored, snapshot['node'])
+        self.assertNotIn('updated_at=', retirement.apply_sql(cfg, snapshot, desired))
+        self.assertIn("to_regclass('public.vm_node_handoffs')", retirement.apply_sql(cfg, snapshot, desired))
+
+    def test_wrong_owner_and_existing_jobs_are_rejected(self):
+        for field, value in [('busy', True), ('open_handoffs', 1)]:
+            cfg, db, proof, now = retirement_fixture()
+            db['snapshot'][field] = value
+            with self.assertRaises(RegistrationError):
+                retirement.prove(cfg, retirement.canonical(db), proof, now)
+        cfg, db, proof, now = retirement_fixture()
+        with self.assertRaises(RegistrationError):
+            retirement.prove(replace(cfg, existing_public_id=str(uuid.uuid4())), retirement.canonical(db), proof, now)
+        db['snapshot']['node']['status'] = 'ACTIVE'
+        with self.assertRaises(RegistrationError):
+            retirement.prove(cfg, retirement.canonical(db), proof, now)
+
+    def test_native_mask_guest_and_custody_drift_are_rejected(self):
+        for filename, field, value in [('after.json', 'kernel', '7.0.14-32-pve'),
+                ('after.json', 'guests', []), ('rebind-intent.json', 'unchanged_runtime_masks', False),
+                ('installation-complete.json', 'userland_masks_equal', False),
+                ('rebind-candidate/authority', 'reservation_retirement_sha256', 'd' * 64),
+                ('rebind-candidate/approval', 'policy_sha256', 'd' * 64)]:
+            cfg, db, proof, now = retirement_fixture()
+            payload = retirement.decode(proof[filename]); payload[field] = value
+            proof[filename] = retirement.canonical(payload)
+            with self.assertRaises(RegistrationError):
+                retirement.prove(cfg, retirement.canonical(db), proof, now)
+
+    def test_before_row_drift_refuses_apply_without_writing(self):
+        cfg, db, proof, now = retirement_fixture()
+        before = retirement.canonical(db)
+        actual = json.loads(json.dumps(db['snapshot']))
+        actual['node']['memory_mb'] += 1
+
+        class Drift(Runner):
+            def postgres(self, config, sql):
+                self_test.assertIn('BEGIN READ ONLY', sql)
+                return actual
+
+        self_test = self
+        with patch('node_cpu_registration.check_host'), \
+                patch('node_cpu_registration.protected_bytes', return_value=before), \
+                patch('node_cpu_registration.evidence_files', return_value=(proof, 'e' * 64)):
+            with self.assertRaisesRegex(RegistrationError, 'Current database differs'):
+                retirement.retire(cfg, Path('/proof/before'), retirement.digest(before), Path('/proof'),
+                                  'e' * 64, Drift(), apply=True)
+
+
 @unittest.skipUnless(os.environ.get('PICKLE_TEST_POSTGRES_IMAGE'), 'opt in with an already present PostgreSQL image digest')
 class PostgreSQLRegistrationTests(unittest.TestCase):
     @classmethod
@@ -342,7 +463,14 @@ CREATE TABLE ip_pools(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,name te
 CREATE TABLE nodes(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,public_id uuid NOT NULL DEFAULT gen_random_uuid() UNIQUE,
  name text UNIQUE NOT NULL,api_host text,status node_status DEFAULT 'ACTIVE',cpu_threads integer,memory_mb integer,
  disk_capacity_gb bigint,vm_bridge text,storage text,ip_pool_id bigint REFERENCES ip_pools(id),labels jsonb DEFAULT '{}',updated_at timestamptz DEFAULT now());
-CREATE TABLE vms(node_id bigint REFERENCES nodes(id),vcpu integer,memory_mb integer,disk_gb integer,status text,deleted_at timestamptz);
+CREATE TABLE vms(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,node_id bigint REFERENCES nodes(id),vcpu integer,
+ memory_mb integer,disk_gb integer,status text,deleted_at timestamptz,proxmox_vmid integer,
+ pending_power_action text,power_operation_id uuid,delete_kind text);
+CREATE TABLE provisioning_tasks(vm_id bigint,status text);
+CREATE TABLE vm_power_dispatches(vm_id bigint,terminal boolean);
+CREATE TABLE vm_network_path_operations(vm_id bigint,phase text);
+CREATE TABLE gpu_allocations(id bigint,vm_id bigint);
+CREATE TABLE gpu_operations(allocation_id bigint,phase text);
 CREATE TABLE relays(note text); INSERT INTO relays VALUES ('keep');
 INSERT INTO ip_pools(name,cidr,gateway) VALUES ('guest-private','100.66.0.0/16','100.66.0.1');
 ''', parse=False)
@@ -379,6 +507,32 @@ INSERT INTO ip_pools(name,cidr,gateway) VALUES ('guest-private','100.66.0.0/16',
         self.assertNotEqual(failed.returncode, 0)
         self.assertEqual(self.pg('SELECT count(*) FROM nodes;'), 0)
         self.assertEqual(self.pg("SELECT to_jsonb(host(gateway)) FROM ip_pools;"), '100.66.0.2')
+
+    def test_cpu_scope_ignores_deleted_history_checks_handoffs_and_keeps_original_row_shape(self):
+        previous = replace(self.config, reserve_cpu_threads=12, cpu_allocation_ratio=2, committed_vcpu=5)
+        old = self.pg(snapshot_sql(previous))
+        node = self.pg(apply_sql(previous, old, preview(report(previous), old)))['node']
+        config = replace(previous, committed_vcpu=0, existing_public_id=node['public_id'])
+        self.pg("""
+            INSERT INTO vms(node_id,vcpu,memory_mb,disk_gb,status,proxmox_vmid,delete_kind,deleted_at)
+            VALUES (1,2,512,8,'RUNNING',101,NULL,NULL), (1,5,512,8,'DELETED',102,'SELF',now());
+        """, parse=False)
+        before = self.pg(retirement.snapshot_sql(config))
+        self.assertEqual(before['managed'], [{'vmid': 101, 'vcpu': 2, 'status': 'RUNNING'}])
+        self.assertFalse(before['busy'])
+        self.assertEqual(before['open_handoffs'], 0)
+        desired = json.loads(json.dumps(before['node']))
+        cap = desired['labels']['placement_capacity']
+        cap['cpu_policy']['committed_vcpu'] = 0
+        cap['allocatable']['cpu_threads'] = 40
+        sql = retirement.apply_sql(config, before, desired)
+        self.pg('CREATE TABLE vm_node_handoffs(closed_at timestamptz); INSERT INTO vm_node_handoffs VALUES (NULL);', parse=False)
+        self.assertEqual(self.pg(retirement.snapshot_sql(config))['open_handoffs'], 1)
+        self.assertNotEqual(self.pg(sql, success=False).returncode, 0)
+        self.assertEqual(self.pg(retirement.snapshot_sql(config))['node'], node)
+        self.pg('UPDATE vm_node_handoffs SET closed_at=now();', parse=False)
+        self.assertEqual(self.pg(sql), desired)
+        self.assertEqual(self.pg(retirement.snapshot_sql(config)), {**before, 'node': desired})
 
 
 if __name__ == '__main__':

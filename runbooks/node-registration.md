@@ -138,6 +138,46 @@ MAINTENANCE에 두세요. 재등록으로 기존 상태는 바뀌지 않아요.
 기존 `placement_capacity`가 알려진 schema 1/2 형상이나 정수 타입, 계산식과 다르거나 `node_registration`이
 object가 아니면 덮어쓰지 않아요. 모르는 예약 방식은 별도로 검토해야 해요.
 
+## 폐기한 외부 VM의 CPU 예약 반영
+
+외부 VM의 예약량만 없앨 때 `retire-cpu-reservation`을 사용해요. 실제 RAM이나 디스크가
+기존 등록값과 달라도 이 명령은 CPU 예약량과 CPU 배치 한도만 바꿔요. 노드의 기존 타임스탬프와
+그 밖의 필드는 그대로 유지해요.
+
+대상 노드를 `MAINTENANCE`에 두고 진행 중인 VM 작업과 열린 노드 인계를 끝내 주세요. 환경
+등록 JSON에 기존 노드 UUID와 기존 CPU 공유 비율 및 물리 예약량을 넣고, `committed_vcpu`는
+`0`으로 지정해요. root 소유 0600 파일을 사용해요. 다음 명령은 DB 호스트에서 대상 행과
+현재 관리 VM ID를 읽고, 보호된 출력의 SHA-256을 반환해요.
+
+```bash
+python3 scripts/register-node.py collect-cpu-reservation \
+  --config "$REGISTRATION_CONFIG" --output "$DB_BEFORE"
+```
+
+호스트 CPU 격리 도구의 예약 폐기 증거에는 위 파일의 SHA-256을 `db_inventory_sha256`으로
+포함해요. 실제 격리 정책 갱신을 끝낸 뒤 보호된 시도 디렉터리에서 `before.json`, `after.json`,
+`installation-complete.json`, `activation-complete.json`, `rebind-intent.json`,
+`rebind-complete.json`, `reservation-retirement.json`과 `rebind-prior/policy`,
+`rebind-candidate/{policy,authority,approval}`을 같은 배치로 가져와요. 파일은 root 소유
+0600, 디렉터리는 root 소유 0700으로 유지해요. DB 호스트에서 증거 묶음의 SHA-256을 계산해
+전송 전 검토한 값과 대조해요.
+
+```bash
+python3 scripts/register-node.py cpu-reservation-evidence --native-dir "$NATIVE_DIR"
+python3 scripts/register-node.py retire-cpu-reservation \
+  --config "$REGISTRATION_CONFIG" --before "$DB_BEFORE" --before-sha256 "$DB_BEFORE_SHA" \
+  --native-dir "$NATIVE_DIR" --native-sha256 "$NATIVE_SHA"
+```
+
+미리보기에서 같은 부팅의 CPU 경계와 등록 VM ID, 검토한 과거 예약량, 승인 기록, 현재 DB 행을
+확인해요. 증거는 15분 이내여야 해요. 승인된 적용 시에만 `--backup-dir "$REVIEW_BACKUP" --apply`를
+추가해요. 쓰기 전과 커밋 결과, 독립 재조회 결과가 별도 보호 파일에 기록돼요. 노드 인계가
+남아 있으면 `MAINTENANCE`를 유지해요.
+
+예약을 되돌릴 때는 열린 인계를 먼저 확정하고, 현재 등록 vCPU가 이전 한도를 넘지 않는지 확인해요.
+보호된 쓰기 전과 완료 기록에 맞는 현재 행으로 CPU 두 필드의 원복을 검토해요. 이미 완료된
+호스트 갱신을 되돌리는 작업에는 별도의 CPU 정책 승인과 실제 경계 확인이 필요해요.
+
 ## 실패와 복구
 
 DB가 응답하지 않았거나 결과 파일 기록에 실패했다면 적용 결과를 단정하지 마세요.
