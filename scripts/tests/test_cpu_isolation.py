@@ -50,7 +50,7 @@ def observation(config=None):
             groups[name]['thread_cpu_sets'] = [mask]
     guests.append({'kind': 'qemu', 'vmid': 100001, 'status': 'running', 'template': False,
                    'affinity': None, 'hookscript': c.HOOK_VOLUME})
-    return {'node': config['node'], 'kernel': config['expected_kernel'], 'pve_release': '9.2.11',
+    return {'node': config['node'], 'kernel': config['expected_kernel'], 'pve_release': config['expected_pve_release'],
             'systemd_major': 257, 'observed_at_utc': datetime.now(timezone.utc).isoformat(),
             'boot_id': '935dd91e-dca3-4e23-80fc-c28597b9a8c9', 'topology': topology(config['physical_cores']),
             'masks': masks, 'required_code_sha256': config['required_code_sha256'],
@@ -181,6 +181,140 @@ class CpuIsolationTests(unittest.TestCase):
                      lambda x:x['guests'][0].update(vmid=299), lambda x:x['guests'][0].update(cores=4)):
             bad = copy.deepcopy(observation()); edit(bad)
             with self.subTest(edit=edit), self.assertRaises(c.IsolationError): c.verify(policy(), bad, authority_sha256='d'*64)
+
+    def test_kernel_policy_admits_only_explicit_reviewed_versions_and_exact_code_pins(self):
+        previous = policy()
+        candidate = '7.0.14-32-pve'
+        upgraded = previous | {'expected_kernel': candidate}
+        transitional = previous | {'schema_version': 2, 'expected_kernel_alternatives': [candidate]}
+        for config, kernel in ((previous, previous['expected_kernel']), (upgraded, candidate),
+                               (transitional, previous['expected_kernel']), (transitional, candidate)):
+            with self.subTest(config=config, kernel=kernel):
+                report = observation(config) | {'kernel': kernel}
+                self.assertEqual(c.validate_observation(config, report), report['masks'])
+        for alternate in ([], candidate, [previous['expected_kernel']], ['7.0.14-31-pve'],
+                          [candidate, '7.0.14-33-pve'], [True]):
+            with self.subTest(alternate=alternate), self.assertRaises(c.IsolationError):
+                c.validate_config(transitional | {'expected_kernel_alternatives': alternate})
+        with self.assertRaisesRegex(c.IsolationError, 'policy field'):
+            c.validate_config(previous | {'expected_kernel_alternatives': [candidate]})
+        with self.assertRaisesRegex(c.IsolationError, 'kernel/PVE/systemd'):
+            c.validate_config(upgraded | {'expected_pve_release': '9.3.1'})
+        for config, edit in ((previous, {'kernel': candidate}), (transitional, {'kernel': '7.0.14-33-pve'}),
+                             (transitional, {'pve_release': '9.3.1'}),
+                             (upgraded, {'required_code_sha256': {}})):
+            with self.subTest(edit=edit), self.assertRaises(c.IsolationError):
+                c.validate_observation(config, observation(config) | edit)
+
+    def test_pre_start_preserves_local_enrollment_and_all_target_boundary_checks(self):
+        config = policy()
+        report = observation(config)
+        with patch.object(c, 'installed_custody') as custody, patch.object(c, 'observe', return_value=report), \
+             patch.object(c, 'read', return_value=b'protected authority'), \
+             patch.object(c, 'command', return_value='active'), patch.object(c, 'verify_incoming_qemu') as incoming:
+            with patch.dict(c.os.environ, {'PVE_MIGRATED_FROM': ''}):
+                c.native_start(config, 'qemu', 100001)
+                with self.assertRaisesRegex(c.IsolationError, 'not enrolled'):
+                    c.native_start(config, 'qemu', 100002)
+            incoming.assert_not_called()
+            with patch.dict(c.os.environ, {'PVE_MIGRATED_FROM': 'source-example'}):
+                c.native_start(config, 'qemu', 100002)
+                incoming.assert_called_once_with(config['node'], 'source-example', 100002, report['masks']['student'])
+                incoming.reset_mock()
+                with self.assertRaisesRegex(c.IsolationError, 'local configuration'):
+                    c.native_start(config, 'qemu', 100001)
+                report['cgroups']['qemu.slice']['cpuset.cpus.effective'] = '0,1'
+                with self.assertRaises(c.IsolationError):
+                    c.native_start(config, 'qemu', 100002)
+            incoming.assert_not_called()
+            self.assertEqual(custody.call_count, 5)
+
+    def test_incoming_requires_unique_running_locked_source_and_exact_config_custody(self):
+        vmid = 100002
+        source = 'source-example'
+        target = 'target-example'
+        raw = b'lock: migrate\nhookscript: local:snippets/pickle-cpu-isolation-hook.py\n'
+        digest = hashlib.sha1(raw, usedforsecurity=False).hexdigest()
+        valid = {'digest': digest, 'lock': 'migrate', 'hookscript': c.HOOK_VOLUME,
+                 'affinity': '6,7', 'template': False}
+        upid = f'UPID:{source}:00000001:100000002:00000003:qmigrate:{vmid}:root@pam:'
+        task = {'upid': upid, 'node': source, 'type': 'qmigrate', 'id': str(vmid)}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source_path = root / 'nodes' / source / 'qemu-server' / f'{vmid}.conf'
+            source_path.parent.mkdir(parents=True)
+            source_path.write_bytes(raw)
+            vmlist = root / '.vmlist'
+            owner = {'node': source, 'type': 'qemu'}
+            def record(value):
+                vmlist.write_text(json.dumps({'version': 1, 'ids': {str(vmid): value}}))
+            def check():
+                c.verify_incoming_qemu(target, source, vmid, '6,7,18,19')
+            def native(argv):
+                if argv[0] == 'perl':
+                    self.assertEqual(argv[-2:], [str(vmid), source])
+                    self.assertIn('PVE::QemuConfig->load_config($vmid, $source)', argv[-3])
+                    return json.dumps(valid)
+                api = f'/nodes/{source}'
+                if argv[2] == f'{api}/qemu/{vmid}/status/current':
+                    return json.dumps({'status': 'running'})
+                if argv[2] == f'{api}/tasks':
+                    self.assertEqual(argv[3:11], ['--source', 'active', '--typefilter', 'qmigrate',
+                                                  '--vmid', str(vmid), '--limit', '2'])
+                    return json.dumps([task])
+                self.assertEqual(argv[:3], ['pvesh', 'get', f'{api}/tasks/{upid}/status'])
+                return json.dumps(task | {'status': 'running'})
+            record(owner)
+            # Temp directories cannot model the native root-only pmxcfs ancestors.
+            with patch.object(c, 'PMXCFS', root), \
+                 patch.object(c, 'read', side_effect=lambda path, **options: path.read_bytes()), \
+                 patch.object(c, 'command', side_effect=native) as command:
+                check()
+                self.assertEqual(command.call_count, 4)
+                for invalid_owner in ({'node': target, 'type': 'qemu'}, {'node': source, 'type': 'lxc'}):
+                    record(invalid_owner)
+                    with self.assertRaisesRegex(c.IsolationError, 'owner differs'):
+                        check()
+                record(owner)
+                for kind in ('lxc', 'qemu-server'):
+                    duplicate = root / 'nodes' / target / kind / f'{vmid}.conf'
+                    duplicate.parent.mkdir(parents=True)
+                    duplicate.write_bytes(raw)
+                    with self.assertRaisesRegex(c.IsolationError, 'owner differs'):
+                        check()
+                    duplicate.unlink()
+                for key, value in (('lock', None), ('lock', 'backup'), ('hookscript', None),
+                                   ('template', True), ('affinity', '0,6'), ('digest', 'bad')):
+                    with self.subTest(key=key, value=value):
+                        command.side_effect = [json.dumps(valid | {key: value})]
+                        with self.assertRaises(c.IsolationError):
+                            check()
+                command.side_effect = [json.dumps(valid), json.dumps({'status': 'stopped'})]
+                with self.assertRaisesRegex(c.IsolationError, 'running source'):
+                    check()
+                current = json.dumps({'status': 'running'})
+                invalid_tasks = ([], [task, task], [task | {'endtime': 10}],
+                                 [task | {'node': target}], [task | {'type': 'qmstart'}],
+                                 [task | {'upid': upid.replace(f':{vmid}:', ':100009:')}])
+                for entries in invalid_tasks:
+                    with self.subTest(entries=entries), self.assertRaisesRegex(c.IsolationError, 'migration task'):
+                        command.side_effect = [json.dumps(valid), current, json.dumps(entries)]
+                        check()
+                for edit in ({'status': 'stopped'}, {'id': '100009'}, {'upid': 'another'}):
+                    with self.subTest(worker=edit), self.assertRaisesRegex(c.IsolationError, 'worker is not running'):
+                        worker = task | {'status': 'running'} | edit
+                        command.side_effect = [json.dumps(valid), current, json.dumps([task]), json.dumps(worker)]
+                        check()
+                def changed(argv):
+                    result = native(argv)
+                    if argv[0] == 'pvesh' and argv[2].endswith('/status'):
+                        source_path.write_bytes(raw + b'cores: 2\n')
+                    return result
+                command.side_effect = changed
+                with self.assertRaisesRegex(c.IsolationError, 'changed during admission'):
+                    check()
+                with self.assertRaisesRegex(c.IsolationError, 'Invalid incoming QEMU source'):
+                    c.verify_incoming_qemu(target, '../' + source, vmid, '6,7')
 
     def test_invalid_degraded_exclusive_effective_and_thread_escape_fail(self):
         for edit in (lambda x:x['cgroups']['lxc'].update({'cpuset.cpus.partition':'root invalid (hotplug)'}),

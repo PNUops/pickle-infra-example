@@ -19,6 +19,7 @@ import sys
 INSTALL_REVIEWED = False
 APPLY_REVIEWED = False
 CG = Path('/sys/fs/cgroup')
+PMXCFS = Path('/etc/pve')
 POLICY_PATH = Path('/etc/pickle/cpu-isolation/policy.json')
 PROGRAM_PATH = Path('/usr/local/libexec/pickle-cpu-isolation.py')
 HOOK_PATH = Path('/var/lib/vz/snippets/pickle-cpu-isolation-hook.py')
@@ -27,6 +28,7 @@ CONTROL_NAMES = ('system.slice', 'user.slice', 'init.scope', 'lxc.monitor', 'lxc
 DROPIN_GROUPS = ('system.slice', 'user.slice', 'init.scope', 'qemu.slice',
                  'pve-container@.service', 'pve-guests.service')
 CPU_DROPIN = '90-pickle-cpu-isolation.conf'
+REVIEWED_KERNELS = ('7.0.14-15-pve', '7.0.14-32-pve')
 EXISTING_DROPINS = {'pve-guests.service': {
     'example-production-network.conf':
         '4bd160888cfc1743de5f7fd89b59b9dbba37ddd10080506fd03b95a0868e587e'}}
@@ -107,12 +109,16 @@ def load_json(raw):
 
 
 def validate_config(c):
-    need(type(c) is dict and set(c) == {'schema_version', 'node', 'physical_cores',
+    need(type(c) is dict and type(c.get('schema_version')) is int and
+         c['schema_version'] in (1, 2), 'Unknown policy schema')
+    fields = {'schema_version', 'node', 'physical_cores',
          'host_core_ids', 'platform_core_ids', 'platform_cts', 'parked_ct_ids',
          'committed_vcpu', 'expected_kernel', 'expected_pve_release',
          'expected_systemd_major', 'required_code_sha256',
-         'clone_inheritance_review_ref'}, 'Unknown or missing policy field')
-    need(type(c['schema_version']) is int and c['schema_version'] == 1, 'Unknown policy schema')
+         'clone_inheritance_review_ref'}
+    if c['schema_version'] == 2:
+        fields.add('expected_kernel_alternatives')
+    need(set(c) == fields, 'Unknown or missing policy field')
     need(type(c['node']) is str and re.fullmatch('[a-z][a-z0-9-]{0,62}', c['node']), 'Invalid node')
     need(whole(c['physical_cores'], 7) in (12, 16), 'Unsupported physical core count')
     need(c['host_core_ids'] == [0, 1] and c['platform_core_ids'] == [2, 3, 4, 5]
@@ -120,9 +126,14 @@ def validate_config(c):
          'Host/platform physical core policy differs')
     whole(c['committed_vcpu'])
     need(c['committed_vcpu'] < (c['physical_cores'] * 2 - 12) * 2, 'No student budget')
-    need(c['expected_kernel'] == '7.0.14-15-pve' and c['expected_pve_release'] == '9.2.11'
+    need(c['expected_kernel'] in REVIEWED_KERNELS and c['expected_pve_release'] == '9.2.11'
          and type(c['expected_systemd_major']) is int and c['expected_systemd_major'] == 257,
          'Unsupported kernel/PVE/systemd contract')
+    if c['schema_version'] == 2:
+        alternatives = c['expected_kernel_alternatives']
+        need(type(alternatives) is list and len(alternatives) == 1 and
+             alternatives[0] in REVIEWED_KERNELS and alternatives[0] != c['expected_kernel'],
+             'Invalid reviewed kernel alternative')
     need(type(c['required_code_sha256']) is dict and set(c['required_code_sha256']) == set(CODE_PATHS),
          'Installed PVE code pins are incomplete')
     for value in c['required_code_sha256'].values():
@@ -415,11 +426,12 @@ def observe(c):
 
 
 def validate_observation(c, report, *, fresh=True):
-    need(report['node'] == c['node'] and report['kernel'] == c['expected_kernel'] and
+    expected = derive(c, report['topology'])
+    kernels = (c['expected_kernel'], *c.get('expected_kernel_alternatives', ()))
+    need(report['node'] == c['node'] and report['kernel'] in kernels and
          report['pve_release'] == c['expected_pve_release'] and
          report['systemd_major'] == c['expected_systemd_major'], 'Native runtime contract differs')
     need(report['required_code_sha256'] == c['required_code_sha256'], 'Installed PVE code drift')
-    expected = derive(c, report['topology'])
     need(report['masks'] == expected, 'Mask or topology digest differs')
     if fresh:
         age = (datetime.now(timezone.utc) - datetime.fromisoformat(report['observed_at_utc'])).total_seconds()
@@ -906,18 +918,85 @@ def apply_parents(c, *, authorization_check=None):
             check(); write_cgroup(base + '/ns', 'cpuset.cpus', value)
 
 
+def incoming_owner(source, vmid):
+    """Locate the only VM configuration visible in the local cluster filesystem."""
+    record = load_json(read(PMXCFS / '.vmlist', limit=4194304, protected=True))['ids'].get(str(vmid))
+    path = PMXCFS / 'nodes' / source / 'qemu-server' / f'{vmid}.conf'
+    need(type(record) is dict and record.get('node') == source and record.get('type') == 'qemu'
+         and list((PMXCFS / 'nodes').glob(f'*/qemu-server/{vmid}.conf')) == [path]
+         and not any((PMXCFS / 'nodes').glob(f'*/lxc/{vmid}.conf')),
+         'Incoming QEMU configuration owner differs')
+    return path
+
+
+def verify_source_migration_task(source, vmid):
+    api = f'/nodes/{source}/tasks'
+    tasks = load_json(command(['pvesh', 'get', api, '--source', 'active', '--typefilter', 'qmigrate',
+                               '--vmid', str(vmid), '--limit', '2', '--output-format', 'json']))
+    need(type(tasks) is list and len(tasks) == 1 and type(tasks[0]) is dict,
+         'Incoming QEMU must have one active source migration task')
+    task = tasks[0]
+    upid = task.get('upid')
+    upid_pattern = rf'UPID:{re.escape(source)}:(?:[0-9A-F]{{8,16}}:){{3}}qmigrate:{vmid}:[A-Za-z0-9_.@+!-]+:'
+    need(task.get('node') == source and task.get('type') == 'qmigrate' and task.get('id') == str(vmid)
+         and 'endtime' not in task and type(upid) is str and re.fullmatch(upid_pattern, upid),
+         'Incoming QEMU source migration task identity differs')
+    worker = load_json(command(['pvesh', 'get', f'{api}/{upid}/status', '--output-format', 'json']))
+    # PVE's task status uses the worker PID and its start time, not the active log alone.
+    need(type(worker) is dict and worker.get('status') == 'running' and worker.get('upid') == upid
+         and worker.get('node') == source and worker.get('type') == 'qmigrate' and worker.get('id') == str(vmid),
+         'Incoming QEMU source migration worker is not running')
+
+
+def verify_incoming_qemu(node, source, vmid, student_cpus):
+    """Check the PVE source owner while the target pre-start hook still holds its lock."""
+    need(re.fullmatch('[a-z][a-z0-9-]{0,62}', source) and source != node,
+         'Invalid incoming QEMU source')
+    path = incoming_owner(source, vmid)
+    raw = read(path, protected=True)
+    # Use the same native parser as vm_start, without taking its config lock again.
+    # Only the fields involved in admission cross the subprocess boundary.
+    parser = '''
+my ($vmid, $source) = @ARGV;
+my $conf = PVE::QemuConfig->load_config($vmid, $source);
+my %admission = map { $_ => $conf->{$_} } qw(digest lock hookscript affinity);
+$admission{template} = PVE::QemuConfig->is_template($conf) ? JSON::PP::true : JSON::PP::false;
+print encode_json(\\%admission);
+'''
+    config = load_json(command(['perl', '-MPVE::QemuConfig', '-MJSON::PP', '-e', parser, str(vmid), source]))
+    # PVE's SHA-1 is an API coherence value. Independently compare the full bytes below.
+    need(config['digest'] == hashlib.sha1(raw, usedforsecurity=False).hexdigest(),
+         'Incoming QEMU native configuration digest differs')
+    need(config['lock'] == 'migrate' and config['hookscript'] == HOOK_VOLUME and config['template'] is False,
+         'Incoming QEMU lacks a migration lock or enrolled non-template hook')
+    need(config['affinity'] is None or cpus(config['affinity']) <= cpus(student_cpus),
+         'Incoming QEMU affinity escapes student CPUs')
+    status = load_json(command(['pvesh', 'get', f'/nodes/{source}/qemu/{vmid}/status/current',
+                                '--output-format', 'json']))
+    need(status.get('status') == 'running', 'Incoming QEMU has no running source')
+    verify_source_migration_task(source, vmid)
+    need(incoming_owner(source, vmid) == path and read(path, protected=True) == raw,
+         'Incoming QEMU configuration changed during admission')
+
+
 def native_start(c, kind, vmid):
     whole(vmid, 100)
     installed_custody(c)
     need(command(['systemctl','is-active','pickle-cpu-isolation.service']).strip()=='active',
          'Persistent CPU unit is not active')
     report = observe(c)
-    verify(c, report, authority_sha256=sha(read(POLICY_PATH.parent / 'authority.json', protected=True)))
+    proof = verify(c, report, authority_sha256=sha(read(POLICY_PATH.parent / 'authority.json', protected=True)))
     if kind == 'lxc':
         need(vmid in {x['vmid'] for x in c['platform_cts']}, 'Only classified platform CTs may start')
     else:
-        need(any(g['kind'] == 'qemu' and g['vmid'] == vmid and not g['template']
-                 and g['hookscript'] == HOOK_VOLUME for g in report['guests']), 'QEMU caller is not enrolled')
+        local = [g for g in report['guests'] if g['kind'] == 'qemu' and g['vmid'] == vmid]
+        source = os.environ.get('PVE_MIGRATED_FROM')
+        if source:
+            need(not local, 'Incoming QEMU already has a local configuration')
+            verify_incoming_qemu(c['node'], source, vmid, proof['masks']['student'])
+        else:
+            need(any(not g['template'] and g['hookscript'] == HOOK_VOLUME for g in local),
+                 'QEMU caller is not enrolled')
 
 
 def main():
