@@ -15,6 +15,7 @@ import socket
 import stat
 import subprocess
 import sys
+import time
 
 INSTALL_REVIEWED = False
 APPLY_REVIEWED = False
@@ -38,10 +39,16 @@ CODE_PATHS = ('/usr/share/perl5/PVE/QemuServer.pm', '/usr/share/perl5/PVE/API2/Q
 CF = ('cgroup.controllers', 'cgroup.subtree_control', 'cgroup.procs',
       'cpuset.cpus', 'cpuset.cpus.effective', 'cpuset.cpus.exclusive',
       'cpuset.cpus.exclusive.effective', 'cpuset.cpus.partition')
+BOOT_CENSUS_ATTEMPTS = 3
+BOOT_CENSUS_RETRY_SECONDS = 0.25
 
 
 class IsolationError(ValueError):
     """A policy, native state or custody precondition is unmet."""
+
+
+class CensusChanged(IsolationError):
+    """A process, thread, or native scope changed during collection."""
 
 
 def need(condition, reason):
@@ -283,13 +290,45 @@ def proc_start(tid):
     return int(fields[19])
 
 
+def scope_walk_error(error):
+    if isinstance(error, (FileNotFoundError, ProcessLookupError)):
+        raise CensusChanged('A QEMU scope member disappeared during collection') from error
+    raise error
+
+
+def qemu_scope_census():
+    """Capture numeric scopes and assign each observed TID to its scope."""
+    try:
+        children = list((CG / 'qemu.slice').iterdir())
+    except FileNotFoundError:
+        # A fresh boot can legitimately have no student slice before apply.
+        children = []
+    scopes = sorted(path for path in children if re.fullmatch(r'[1-9][0-9]*\.scope', path.name))
+    vmids = set()
+    tids = {}
+    for scope in scopes:
+        vmid = int(scope.name[:-6])
+        vmids.add(vmid)
+        for directory, _, _ in os.walk(scope, onerror=scope_walk_error):
+            parent = Path(directory)
+            try:
+                members = read(parent / 'cgroup.threads').decode().split()
+            except FileNotFoundError:
+                try:
+                    parent.stat()
+                except FileNotFoundError as disappeared:
+                    raise CensusChanged('A QEMU scope member disappeared during collection') from disappeared
+                # A missing control in a still-present cgroup is a hard error.
+                raise
+            for member in members:
+                tid = int(member)
+                need(tid not in tids, 'Duplicate native QEMU scope thread')
+                tids[tid] = vmid
+    return vmids, tids
+
+
 def qemu_inventory():
-    scopes = sorted(int(x.name[:-6]) for x in (CG / 'qemu.slice').glob('*.scope')
-                    if re.fullmatch(r'[1-9][0-9]*\.scope', x.name))
-    initial_tids = set()
-    for vmid in scopes:
-        for path in (CG / 'qemu.slice' / (str(vmid) + '.scope')).rglob('cgroup.threads'):
-            initial_tids.update(int(x) for x in read(path).decode().split())
+    initial = qemu_scope_census()
     threads = {}
     processes = set()
     scanned = 0
@@ -298,19 +337,19 @@ def qemu_inventory():
             continue
         try:
             exe = Path(os.readlink(proc / 'exe')).name
+        except (FileNotFoundError, ProcessLookupError):
+            # Kernel helpers can have no executable symlink. They still belong
+            # in the vhost census; an absent exe must not skip their tasks.
+            exe = ''
+        try:
             if exe.startswith('qemu-system-') or exe == 'kvm':
                 group = read(proc / 'cgroup', 4096).decode().strip()
                 match = re.fullmatch(r'0::/qemu\.slice/([1-9][0-9]*)\.scope', group)
                 need(match is not None, 'QEMU process is outside the bounded parent')
                 processes.add(int(match.group(1)))
-        except (FileNotFoundError, ProcessLookupError):
-            # Kernel helpers can have no executable symlink. They still belong
-            # in the vhost census; an absent exe must not skip their tasks.
-            pass
-        try:
             tasks = list((proc / 'task').iterdir())
-        except (FileNotFoundError, ProcessLookupError):
-            raise IsolationError('A process disappeared during the complete thread census')
+        except (FileNotFoundError, ProcessLookupError) as error:
+            raise CensusChanged('A process disappeared during the complete thread census') from error
         for task in tasks:
             try:
                 tid = int(task.name)
@@ -324,20 +363,21 @@ def qemu_inventory():
                 need(not is_vhost or match is not None, 'vhost helper is outside the bounded parent')
                 if match:
                     allowed = cpu_text(os.sched_getaffinity(tid))
-                    need(proc_start(tid) == start, 'Thread identity changed during collection')
+                    if proc_start(tid) != start:
+                        raise CensusChanged('Thread identity changed during collection')
+                    need(tid not in threads, 'Duplicate process census thread')
                     threads[tid] = {'vmid': int(match.group(1)), 'tid': tid, 'start_ticks': start,
                                     'kind': 'vhost' if is_vhost else 'qemu',
                                     'cgroup': group[3:], 'allowed_cpus': allowed}
-            except (FileNotFoundError, ProcessLookupError):
-                raise IsolationError('A thread disappeared during the complete thread census')
-    # The scope prefix is fixed; this second census detects a missed native
-    # thread or a process which entered/left during observation.
-    native_tids = set()
-    for vmid in scopes:
-        for path in (CG / 'qemu.slice' / (str(vmid) + '.scope')).rglob('cgroup.threads'):
-            native_tids.update(int(x) for x in read(path).decode().split())
-    need(initial_tids == native_tids == set(threads), 'Native scope/proc thread census changed or is incomplete')
-    return {'scope_vmids': scopes, 'qemu_process_vmids': sorted(processes),
+            except (FileNotFoundError, ProcessLookupError) as error:
+                raise CensusChanged('A thread disappeared during the complete thread census') from error
+    final = qemu_scope_census()
+    if initial != final:
+        raise CensusChanged('Native QEMU scope membership changed during collection')
+    scopes, native_tids = final
+    need(native_tids == {tid: thread['vmid'] for tid, thread in threads.items()},
+         'Stable native scope and process thread inventories differ')
+    return {'scope_vmids': sorted(scopes), 'qemu_process_vmids': sorted(processes),
             'threads': sorted(threads.values(), key=lambda x: (x['vmid'], x['tid'])),
             'vhost_scan_complete': True, 'thread_scan_complete': True}
 
@@ -999,6 +1039,54 @@ def native_start(c, kind, vmid):
                  'QEMU caller is not enrolled')
 
 
+def observe_boot(c):
+    for attempt in range(BOOT_CENSUS_ATTEMPTS):
+        try:
+            return observe(c)
+        except CensusChanged:
+            if attempt == BOOT_CENSUS_ATTEMPTS - 1:
+                raise
+            time.sleep(BOOT_CENSUS_RETRY_SECONDS)
+
+
+def boot_apply(c):
+    saved = read(POLICY_PATH.parent / 'approval.json', protected=True)
+    approval(saved, c, read(__file__, protected=True), boot=True)
+    initial = installed_custody(c, allow_initial=True)
+    record = approval(saved, c, read(__file__, protected=True), boot=True)
+    previous = Path('/var/backups') / ('pickle-cpu-isolation-' + record['nonce'])
+    need((previous / 'installation-complete.json').is_file() and
+         not (previous / 'installation-incomplete.json').exists(),
+         'Incomplete initial install is not replayable at boot')
+    report = observe_boot(c)
+    validate_observation(c, report)
+    attempt = Path('/var/lib') / ('pickle-cpu-isolation-boot-' + report['boot_id'])
+    trusted_directory(attempt.parent)
+    # Creating a new attempt is the replay fence. An existing one is never reused.
+    attempt.mkdir(mode=0o700)
+    os.chmod(attempt, 0o700)
+    exclusive(attempt / 'before.json', canonical(report))
+
+    def initial_authorization():
+        approval(saved, c, read(__file__, protected=True), boot=False)
+
+    try:
+        apply_parents(c, authorization_check=initial_authorization if initial else None)
+        final = observe_boot(c)
+        result = verify(c, final, authority_sha256=record['authority_sha256'])
+        if initial:
+            initial_authorization()
+        exclusive(attempt / 'after.json', canonical(final))
+        exclusive(attempt / 'complete.json', canonical(result))
+        return result
+    except BaseException as error:
+        reason = 'census_unstable' if isinstance(error, CensusChanged) else 'precondition_failed'
+        exclusive(attempt / 'incomplete.json', canonical({'partial_effects_possible': True,
+                  'automatic_replay_permitted': False, 'native_verify_complete': False,
+                  'failure_reason': reason}))
+        raise
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('mode', choices=['collect', 'render', 'check', 'install', 'boot-apply',
@@ -1059,39 +1147,15 @@ def main():
     elif args.mode in ('qemu-pre-start', 'lxc-pre-start'):
         native_start(c, 'qemu' if args.mode.startswith('qemu') else 'lxc', args.vmid)
     else:
-        saved = read('/etc/pickle/cpu-isolation/approval.json', protected=True)
-        approval(saved, c, read(__file__, protected=True), boot=True)
-        initial = installed_custody(c,allow_initial=True)
-        record = approval(saved, c, read(__file__, protected=True), boot=True)
-        previous = Path('/var/backups') / ('pickle-cpu-isolation-' + record['nonce'])
-        need((previous / 'installation-complete.json').is_file() and
-             not (previous / 'installation-incomplete.json').exists(), 'Incomplete initial install is not replayable at boot')
-        report = observe(c)
-        validate_observation(c, report)
-        attempt = Path('/var/lib') / ('pickle-cpu-isolation-boot-' + report['boot_id'])
-        trusted_directory(attempt.parent)
-        attempt.mkdir(mode=0o700); os.chmod(attempt, 0o700)
-        exclusive(attempt / 'before.json', canonical(report))
-        try:
-            def initial_authorization():
-                approval(saved,c,read(__file__,protected=True),boot=False)
-            apply_parents(c,authorization_check=initial_authorization if initial else None)
-            final = observe(c)
-            result = verify(c, final, authority_sha256=record['authority_sha256'])
-            if initial:
-                initial_authorization()
-            exclusive(attempt / 'after.json', canonical(final))
-            exclusive(attempt / 'complete.json', canonical(result))
-            print(json.dumps(result))
-        except BaseException:
-            exclusive(attempt / 'incomplete.json', canonical({'partial_effects_possible': True,
-                       'automatic_replay_permitted': False, 'native_verify_complete': False}))
-            raise
+        print(json.dumps(boot_apply(c)))
 
 
 if __name__ == '__main__':
     try:
         main()
+    except CensusChanged:
+        print('cpu-isolation: process census did not settle; preserve protected host records', file=sys.stderr)
+        raise SystemExit(1)
     except (IsolationError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         # Neither native command stderr nor private configuration values escape.
         print('cpu-isolation: precondition failed; preserve the attempt and inspect protected host records', file=sys.stderr)
