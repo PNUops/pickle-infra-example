@@ -1,8 +1,9 @@
 # 호스트와 플랫폼, 학생 CPU 경계
 
-`scripts/cpu-isolation.py`는 Proxmox VE 9.2.11, kernel `7.0.14-15-pve`,
-systemd 257에서 확인한 cgroup v2 경로를 대상으로 해요. 다른 버전과 불완전한
-SMT topology는 거부해요. 기본 작업은 새 후보 생성과 읽기 조회예요.
+`scripts/cpu-isolation.py`는 Proxmox VE 9.2.11, 커널 `7.0.14-15-pve`와
+`7.0.14-32-pve`, systemd 257을 지원 대상으로 제한해요. 정책으로 지정한 실제 버전과
+설치 코드의 SHA-256, 완전한 SMT topology를 시작 전과 부팅 적용 전에 대조해요.
+기본 작업은 새 후보 생성과 읽기 조회예요.
 원본의 `INSTALL_REVIEWED=False`, `APPLY_REVIEWED=False`는 유지하며, 설치와 적용은
 독립 검토를 마친 실행 사본과 **실제 운영자가 승인한 시작과 종료 시각**이 있어야 해요.
 이 문서나 예시의 숫자가 실행 승인을 대신하지 않아요.
@@ -33,6 +34,10 @@ RAM과 디스크 예약량과 실제 `cpu_threads` 컬럼의 물리 총량은 �
 
 `examples/cpu-isolation.json`을 환경별 보호 파일로 복사하고 실제 node, CT 분류와 설치된
 PVE 라이브러리의 SHA-256을 넣어 주세요. 예시의 0 해시와 review 문구는 실제 증거가 아니에요.
+정책 schema 1은 `expected_kernel` 하나만 허용해요. 검토한 두 커널을 전환 중 함께 허용해야
+하면 schema 2에서 `expected_kernel_alternatives` 배열에 다른 한 버전을 기재해요. 예를 들어
+현재 `7.0.14-15-pve`의 대체 버전은 `["7.0.14-32-pve"]`예요. 이 전환에서
+`expected_pve_release`는 `9.2.11`로 유지하며, PVE 버전 변경은 별도로 검증해요.
 `clone_inheritance_review_ref`는 **그 SHA의 설치된** clone 코드가 hook을 상속하는지 확인한
 독립 검토 기록이에요. 소스 조회만으로 clone의 실행 결과나 I/O 부하 검증을 주장하지 않아요.
 복구 CT는 `parked_ct_ids`에 명시하고 반드시 stopped/onboot 0이어야 해요.
@@ -86,6 +91,14 @@ QEMU config를 직접 만드는 것까지 막는 글로벌 PVE hook은 없어요
 범위는 모든 카탈로그 템플릿에 hook이 있고, 정확한 clone 코드와 실제 owned clone에서
 상속을 검증한 뒤에만 인정해요. 새 템플릿은 enrollment 전 활성화하지 않아요.
 다른 node로 이동하기 전에도 같은 executable과 정책, hook volume과 CPU 경계를 확인해야 해요.
+
+같은 클러스터의 라이브 마이그레이션에서는 대상 `pre-start` 시점에 VM 설정의 소유자가
+아직 source 노드예요. 대상 노드의 전체 CPU 검증을 유지하고, PVE가 전달한 source가 같은
+클러스터의 유일한 QEMU 설정 소유자인지 확인해요. 원본 설정이 PVE가 읽은 digest와 일치하고
+`migrate` lock과 등록된 hook이 있어야 해요. 템플릿이거나 source VM이 실행 중이 아니거나
+affinity가 대상 학생 CPU 영역을 벗어나면 시작을 거부해요. 같은 source 노드와 VMID의
+활성 `qmigrate` 작업이 정확히 하나 있고 해당 UPID의 worker가 실행 중인지 확인한 뒤,
+설정 소유자와 원본 바이트를 다시 읽어요. 일반 기동은 대상 노드에 등록된 VM 설정을 요구해요.
 
 local storage는 기존 dir `/var/lib/vz`와 모든 기존 content를 보존한 채 `snippets` 한 종류를
 CAS digest 아래 추가해요. 새 실행 파일은
@@ -265,4 +278,44 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/tests/test_cpu_isolation.py
 기록하지 마세요. 기술 의미는 [Linux cgroup v2 문서](https://github.com/torvalds/linux/blob/master/Documentation/admin-guide/cgroup-v2.rst)와
 [systemd 257의 AllowedCPUs 명세](https://github.com/systemd/systemd/blob/v257/man/systemd.resource-control.xml)를 따라요.
 
-최종 갱신: 2026-11-12
+## 설치된 격리 프로그램과 정책 갱신
+
+이미 검증된 설치의 프로그램과 훅을 갱신할 때는 `scripts/cpu-isolation-rebind.py`를 사용해요.
+현재 프로그램의 실제 custody와 cgroup 경계를 먼저 검증합니다. 기존에 허용한 커널은
+복구 부팅용으로 유지해요. CPU 집합, 게스트 분류, PVE 릴리스와 설치 코드 pin이 바뀌면
+이 갱신 경로를 사용할 수 없어요. 갱신 중 CPU 격리 서비스나 VM을 재시작하지 않아요.
+
+보호된 후보 디렉터리에 검토한 실행 파일 `program.py`와 canonical `policy.json`을 두세요.
+부팅 재적용이 승인된 후보의 `APPLY_REVIEWED`와 실행 파일 SHA-256을 확인하세요.
+기존 형식의 새 승인 기록과 함께 canonical authority JSON을 제공해요. Authority에는
+`schema_version=1`, `operation=installed-cpu-isolation-rebind`, `node`, `before`와
+`candidate`가 있어야 해요. `before`는 실제 기존 `policy`, `program`, `hook`,
+`approval`, `authority`, `manifest`의 SHA-256이고, `candidate`는 새 `program`과
+`policy`의 SHA-256이에요. 기존 설치와 새 승인의 nonce는 달라야 해요.
+
+```bash
+python3 -B scripts/cpu-isolation-rebind.py \
+  --candidate-dir /root/cpu-isolation-candidate \
+  --program-sha256 '<candidate-program-sha256>' \
+  --approval /root/cpu-isolation-candidate/approval.json \
+  --authority /root/cpu-isolation-candidate/authority.json
+```
+
+읽기 점검이 통과하면 승인 창에서 같은 명령에 `--apply`를 넣어요. 설치 직전·직후 파일과
+현재 부팅에서의 실제 마스크를 검사하고 완료 기록을 저장해요. 여러 파일을 교체하는
+동안에는 혼합된 파일 구성이 훅의 custody 검증을 통과하지 않으므로 새 게스트 시작과
+이전을 겹쳐 실행하지 마세요. 이 갱신을 끝냈다는 결과는 현재 커널의 증거예요. 다른 커널은
+격리된 환경에서 먼저 확인하고, 실제 부팅 뒤에는 설치된 도구의 `check`를 다시 실행하세요.
+
+시도가 중간에 끊겼다면 같은 부팅에서 정확한 보호 경로로만 복구해요.
+
+```bash
+python3 -B scripts/cpu-isolation-rebind.py \
+  --recover-attempt '/var/backups/pickle-cpu-isolation-<attempt-nonce>'
+```
+
+이 명령은 현재 부팅과 게스트 상태를 대조하며, 갱신 전후 어느 쪽에도 속하지 않는
+파일은 덮어쓰지 않아요. 복구가 거부되면 보호 기록을 보존하고 커널을 바꾸기 전에
+실제 파일 구성을 먼저 확인하세요.
+
+최종 갱신 날짜는 2026-12-06이에요.
