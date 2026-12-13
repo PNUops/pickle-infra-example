@@ -29,8 +29,8 @@ user ── :22 ──▶ HAProxy (mode tcp, send-proxy-v2)
 
 ## Bring-up (after the instance exists)
 
-1. Open the Lightsail firewall for **TCP 22** and **UDP 51820** (public);
-   nothing else. Keep the instance's own admin SSH on a **different** port.
+1. Open **TCP 22** and **UDP 51820** in the Lightsail public firewall for the
+   SSH relay. Keep the instance's own admin SSH on a **different** port.
 2. `apt-get install -y wireguard-tools haproxy`.
 3. `wireguard/wg0.conf.template` → `/etc/wireguard/wg0.conf`: generate the
    relay keypair (`wg genkey | tee privkey | wg pubkey > pubkey`), fill
@@ -45,3 +45,30 @@ user ── :22 ──▶ HAProxy (mode tcp, send-proxy-v2)
 
 WireGuard keys live in `/etc/wireguard/` on each side (mode 600); the AWS/relay
 SSH key is held by the operator on pve-node. Never commit any of these values.
+
+## LLM HTTPS와 인증서 갱신 중계
+
+`pickle-llm-relay.service`는 같은 인스턴스에서 SSH용 HAProxy와 별도로 동작해요.
+공인 IPv4 TCP 443은 `llm.example.ac.kr` SNI의 TLS를 캠퍼스 오리진
+`203.0.113.10:443`으로 그대로 전달해요. 오리진이 TLS를 종료하고 인증서를 제시해요.
+오리진에는 릴레이 IP가 접속 주소로 보이고, 원래 접속 IP는 릴레이의 시스템 저널에 남아요.
+
+TCP 80은 `llm.example.ac.kr`의 정확한 HTTP-01 챌린지 경로만 기존 오리진 `:80`으로
+전달해요. 운영 Certbot이 쓰는 webroot와 갱신 타이머는 캠퍼스에 있어요.
+
+1. 기존 80·443 리스너와 Lightsail IPv4 방화벽 규칙, DNS 원본 값과 TTL을 확인해요.
+2. `lightsail/haproxy/pickle-llm-relay.cfg`를 `/etc/haproxy/pickle-llm-relay.cfg`에,
+   `lightsail/systemd/pickle-llm-relay.service`를 `/etc/systemd/system/`에 root 소유
+   모드 0644로 설치해요. `haproxy -c -f /etc/haproxy/pickle-llm-relay.cfg`와
+   `systemd-analyze verify /etc/systemd/system/pickle-llm-relay.service`를 통과한 뒤
+   `systemctl daemon-reload`, `systemctl enable --now pickle-llm-relay.service`를 실행해요.
+3. Lightsail의 IPv4 TCP 80·443을 열고, 외부에서 `curl --resolve`로 공인 릴레이 IP
+   `198.51.100.10`을 지정해요. `https://llm.example.ac.kr/v1/models`의 TLS, 인증서 지문과
+   무인증 401을 오리진 직접 접속 결과와 비교해요. 운영 webroot의 임시 챌린지 파일은
+   HTTP 80에서 읽은 본문까지 대조한 뒤 지워요. SSH 22도 새 연결로 확인해요.
+4. 검증이 통과하면 `llm.example.ac.kr`의 A 레코드를 릴레이 IP로 바꿔요. 권한 서버와
+   외부 리졸버 응답, DNS 강제 지정 없이 HTTPS를 확인해요. 운영 Certbot에서
+   `certbot renew --cert-name llm.example.ac.kr --dry-run`으로 HTTP-01 갱신을 검증해요. 실패하면
+   A 레코드와 `dns-llm` 감시 항목의 기대 주소를 전환 전 값으로 복구해요.
+   DNS 캐시에 릴레이가 남는 동안 서비스가 응답할 수 있으면 최소 기존 TTL 동안
+   릴레이를 유지해요. 권한 DNS와 감시 결과가 원복 값을 확인하는지 검증해요.

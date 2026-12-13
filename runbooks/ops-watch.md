@@ -73,7 +73,7 @@
 5. 공개 생성 점검 키를 `/etc/pickle-ops-watch/secrets/public-generation.key`에 둬요. root 소유 `0600`이에요.
 6. 교내 호스트 공개키를 `examples/authorized_keys` 형식으로 `/home/opswatch/.ssh/authorized_keys`에 넣어요.
 7. `install.sh enable-agent`, `install.sh enable-judge`로 타이머를 켜요.
-8. 상태 페이지는 `nginx/pickle-status.conf`를 쓰고, 인증서는 이름 하나짜리 Let's Encrypt HTTP-01로 받아요. Lightsail 방화벽에서 80과 443만 열어요.
+8. 상태 페이지는 `nginx/pickle-status.conf`를 쓰고, 인증서는 이름 하나짜리 Let's Encrypt HTTP-01로 받아요. 이 인스턴스의 공인 IPv4 80·443은 [LLM 릴레이](../lightsail/README.md#llm-https와-인증서-갱신-중계)가 사용해요. 같은 IP에 상태 페이지를 추가할 때는 기존 프런트엔드에서 도메인별로 분기하고, 별도 공인 IP를 쓰는 경우에는 해당 IP에 웹 리스너를 구성해요.
 
 ### 교내 호스트 (pve-node, pve-node-2, pve-node-3, gpu-node)
 
