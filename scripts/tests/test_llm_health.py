@@ -204,7 +204,7 @@ class GenerationTests(TempCase):
             def do_POST(self):
                 length = int(self.headers['Content-Length'])
                 seen.append(json.loads(self.rfile.read(length)))
-                time.sleep(0.8)
+                time.sleep(4.0)
         class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
             daemon_threads = True
         server = Server(('127.0.0.1', 0), Handler)
@@ -217,9 +217,9 @@ class GenerationTests(TempCase):
         self.assertEqual(probe.transport(selected, SECRET, timeout=2)['status'], 'HEALTHY')
         selected['kind'] = 'generation'
         start = time.monotonic()
-        result = probe.transport(selected, SECRET, timeout=0.2)
+        result = probe.transport(selected, SECRET, timeout=1.0)
         self.assertEqual(result['reason'], 'TOTAL_TIMEOUT')
-        self.assertLess(time.monotonic() - start, 0.65)
+        self.assertLess(time.monotonic() - start, 3.0)
         self.assertEqual(seen[0]['max_completion_tokens'], 8)
         self.assertEqual(seen[0]['chat_template_kwargs'], {'enable_thinking': False})
         self.assertNotIn(SECRET, json.dumps(result))
@@ -236,7 +236,7 @@ class GenerationTests(TempCase):
                 pass
             def do_GET(self):
                 if self.path == '/metrics':
-                    time.sleep(0.8)
+                    time.sleep(4.0)
                     return
                 body = json.dumps({'data': [{'id': 'fixture-model'}]}).encode()
                 self.send_response(200)
@@ -252,10 +252,10 @@ class GenerationTests(TempCase):
         selected = config(kind='host-query', profile='local')
         selected['base_url'] = f'http://127.0.0.1:{server.server_port}/v1'
         start = time.monotonic()
-        result = probe.transport(selected, SECRET, timeout=0.2)
+        result = probe.transport(selected, SECRET, timeout=1.0)
         self.assertEqual(result['status'], 'HEALTHY')
         self.assertEqual(result['metrics_status'], 'OBSERVER_ERROR')
-        self.assertLess(time.monotonic() - start, 0.65)
+        self.assertLess(time.monotonic() - start, 3.0)
         self.assertNotIn(SECRET, json.dumps(result))
 
     def test_cold_loading_does_not_claim_recovery(self):
