@@ -109,6 +109,39 @@ class FakeImap:
 
 
 class ExtractTokenTest(unittest.TestCase):
+    def test_reset_mode_refuses_a_non_smoke_recipient_before_connecting(self):
+        def unexpected_connector(*_args):
+            self.fail('must reject non-smoke addresses without contacting IMAP')
+
+        with tempfile.NamedTemporaryFile(mode='w') as credential:
+            credential.write('synthetic')
+            credential.flush()
+            result = sm.main([
+                '--user', 'mailbox@example.test', '--password-file', credential.name,
+                '--password-reset', '--address', 'admin@example.test',
+                '--verify-base', 'https://example.test/reset-password', '--not-before', '0',
+            ], connector=unexpected_connector)
+
+        self.assertEqual(result, 4)
+
+    def test_reset_search_ignores_the_signup_mail_and_reads_the_reset_token(self):
+        from email.message import EmailMessage
+
+        reset_base = BASE.replace('/verify-email', '/reset-password')
+        message = EmailMessage()
+        message['To'] = ADDRESS
+        message['Subject'] = sm.RESET_SUBJECT
+        message['Message-ID'] = '<reset-smoke@example.test>'
+        message.set_content(f'{reset_base}?token={TOKEN}')
+        now = time.time()
+        conn = FakeImap({'INBOX': [(1, now, VERIFY), (2, now, message.as_bytes())]}, gmail=False)
+
+        result = sm.wait_for_token(conn, ADDRESS, reset_base, now, timeout=0, password_reset=True)
+
+        self.assertEqual(result, (TOKEN, 'INBOX', False))
+        self.assertEqual(conn.readonly, [True])
+        self.assertTrue(set(conn.log).isdisjoint(MUTATING))
+
     def test_real_verification_mail_yields_its_token(self):
         self.assertEqual(sm.extract_token(VERIFY, ADDRESS, BASE), TOKEN)
 
