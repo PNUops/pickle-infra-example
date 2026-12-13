@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read one signup verification mail out of the smoke mailbox, read-only.
+"""Read one signup or password-reset mail out of the smoke mailbox, read-only.
 
 smoke-signup.sh signs up a fresh address on the domain whose mail is routed to
 the operator mailbox, and the api stores only the hash of the verification
@@ -46,6 +46,7 @@ import time
 # an account, which for a run-unique address means something is wrong.
 VERIFY_SUBJECT = '[Pickle] 부산대학교 클라우드 플랫폼 이메일 인증'
 NOTICE_SUBJECT = '[Pickle] 부산대학교 클라우드 플랫폼 가입 안내'
+RESET_SUBJECT = '[Pickle] 부산대학교 클라우드 플랫폼 비밀번호 재설정'
 
 # TokenHasher.newToken: 32 random bytes, base64url without padding.
 TOKEN_RE = r'[A-Za-z0-9_-]{43}'
@@ -81,7 +82,7 @@ def recipients(msg) -> list[str]:
     return [addr.lower() for _, addr in getaddresses(msg.get_all('To', [])) if addr]
 
 
-def extract_token(raw: bytes, address: str, verify_base: str) -> str | None:
+def extract_token(raw: bytes, address: str, verify_base: str, *, password_reset: bool = False) -> str | None:
     """Token from one raw message, None if the mail is not for this run.
 
     Raises MailError when the mail is addressed to this run but is not a
@@ -91,11 +92,14 @@ def extract_token(raw: bytes, address: str, verify_base: str) -> str | None:
     if recipients(msg) != [address.lower()]:
         return None
     subject = str(msg.get('Subject', '')).strip()
+    if password_reset and subject == VERIFY_SUBJECT:
+        return None  # The signup phase just received this mail for the same scratch address.
     if subject == NOTICE_SUBJECT:
         raise MailError('the address received the already-registered notice, not a verification mail '
                         '(signup found an existing account for it)')
-    if subject != VERIFY_SUBJECT:
-        raise MailError(f'a mail to this address has an unexpected subject: {subject!r}')
+    expected_subject = RESET_SUBJECT if password_reset else VERIFY_SUBJECT
+    if subject != expected_subject:
+        raise MailError('a mail to this address has an unexpected subject')
 
     link_re = re.compile('^' + re.escape(verify_base) + r'\?token=(' + TOKEN_RE + ')$')
     text_tokens: set[str] = set()
@@ -168,7 +172,8 @@ def _search_date(epoch: float) -> str:
     return time.strftime('%d-%b-%Y', time.gmtime(epoch - 86400))
 
 
-def scan_once(conn, address: str, verify_base: str, not_before: float) -> tuple[list[str], list[tuple[str, bool]]]:
+def scan_once(conn, address: str, verify_base: str, not_before: float,
+              *, password_reset: bool = False) -> tuple[list[str], list[tuple[str, bool]]]:
     """One pass over the folders. Returns (tokens, (folder, is_junk) each came from).
 
     A mail seen in two folders is counted once by its Message-ID. A mail with
@@ -205,7 +210,7 @@ def scan_once(conn, address: str, verify_base: str, not_before: float) -> tuple[
             msg_id = str(email.message_from_bytes(raw, policy=policy.default).get('Message-ID', '')).strip()
             if msg_id and msg_id in seen_ids:
                 continue  # the same mail seen through a second folder
-            token = extract_token(raw, address, verify_base)
+            token = extract_token(raw, address, verify_base, password_reset=password_reset)
             if token is None:
                 continue
             if msg_id:
@@ -217,11 +222,11 @@ def scan_once(conn, address: str, verify_base: str, not_before: float) -> tuple[
 
 def wait_for_token(conn, address: str, verify_base: str, not_before: float,
                    timeout: float, interval: float = 5.0, sleep=time.sleep,
-                   clock=time.monotonic) -> tuple[str, str, bool]:
-    """(token, folder, is_junk) of the one verification mail for this run."""
+                   clock=time.monotonic, *, password_reset: bool = False) -> tuple[str, str, bool]:
+    """(token, folder, is_junk) of the expected mail for this run."""
     deadline = clock() + timeout
     while True:
-        tokens, where = scan_once(conn, address, verify_base, not_before)
+        tokens, where = scan_once(conn, address, verify_base, not_before, password_reset=password_reset)
         if len(tokens) > 1:
             raise MailError(f'{len(tokens)} verification mails reached {address}; expected exactly one')
         if tokens:
@@ -245,6 +250,7 @@ def main(argv: list[str] | None = None, connector=connect) -> int:
     ap.add_argument('--password-file', required=True)
     ap.add_argument('--address')
     ap.add_argument('--verify-base')
+    ap.add_argument('--password-reset', action='store_true', help='read the password-reset mail for this scratch account')
     ap.add_argument('--not-before', type=float)
     ap.add_argument('--timeout', type=float, default=120)
     ap.add_argument('--check-login', action='store_true',
@@ -259,6 +265,11 @@ def main(argv: list[str] | None = None, connector=connect) -> int:
     if not args.check_login and not (args.address and args.verify_base and args.not_before is not None):
         print('mailbox: --address, --verify-base and --not-before are required', file=sys.stderr)
         return 4
+    if args.password_reset and not args.check_login and not re.fullmatch(
+        r'signup-[0-9]+-[0-9]+@[^@\s]+', args.address, re.IGNORECASE
+    ):
+        print('mailbox: password reset requires a signup smoke recipient', file=sys.stderr)
+        return 4
 
     try:
         conn = connector(args.host, args.port, args.user, password)
@@ -272,7 +283,8 @@ def main(argv: list[str] | None = None, connector=connect) -> int:
         if args.check_login:
             return 0
         token, folder, is_junk = wait_for_token(conn, args.address.lower(), args.verify_base,
-                                                args.not_before, args.timeout)
+                                                args.not_before, args.timeout,
+                                                password_reset=args.password_reset)
         # Three lines: the token, whether it came from spam, and the folder.
         print(token)
         print('junk' if is_junk else 'normal')

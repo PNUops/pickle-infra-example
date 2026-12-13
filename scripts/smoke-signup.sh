@@ -39,7 +39,8 @@
 # sign-in, or anything past the first login. No VM, workspace, request or
 # notification is created beyond what signup itself makes.
 #
-# Who receives mail during a run: exactly one message, the verification mail,
+# Who receives mail during a run: the verification mail and, when enabled,
+# one password-reset mail, both
 # to this run's own address signup-<epoch>-<random>@example.com, which the
 # domain's routing delivers to the operator mailbox. Signup and verification
 # notify nobody else: the api publishes no notification and mails no
@@ -69,12 +70,15 @@
 #        PICKLE_SMOKE_IMAP_HOST, PICKLE_SMOKE_SIGNUP_DOMAIN (default
 #        example.com), PICKLE_SMOKE_VERIFY_BASE_URL (default
 #        ORIGIN/verify-email, the api's PICKLE_VERIFICATION_BASE_URL), CTID.
+#        Set PICKLE_SMOKE_PASSWORD_RESET=1 to add the password-reset phase.
+#        PICKLE_SMOKE_RESET_BASE_URL defaults to ORIGIN/reset-password.
 # Requires: curl, jq, python3, pct.
 set -uo pipefail # no -e: cleanup and the summary must run even after failures
 
 ORIGIN="${1:-https://pickle.pusan.ac.kr}"
 BASE="$ORIGIN/api/v1"
 VERIFY_BASE="${PICKLE_SMOKE_VERIFY_BASE_URL:-$ORIGIN/verify-email}"
+RESET_BASE="${PICKLE_SMOKE_RESET_BASE_URL:-$ORIGIN/reset-password}"
 CTID="${CTID:-101}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 VAULT="${VAULT:-/path/to/secrets-vault}"
@@ -347,24 +351,33 @@ phase_signup() {
 # ── phase 2: the verification mail ──
 phase_mail() {
   # Three lines on stdout: the token, "junk" or "normal", and the folder.
+  local label="${1:-verification}" base="${2:-$VERIFY_BASE}" sent_at="${3:-$SIGNUP_AT}"
   local rc out rest kind folder
+  local -a mode=()
+  [ "$label" = "password reset" ] && mode=(--password-reset)
   out=$(python3 -B "$MAILBOX" --host "$IMAP_HOST" --user "$IMAP_USER" \
-    --password-file "$IMAP_PW_FILE" --address "$USER_EMAIL" --verify-base "$VERIFY_BASE" \
-    --not-before "$SIGNUP_AT" --timeout 120)
+    --password-file "$IMAP_PW_FILE" --address "$USER_EMAIL" --verify-base "$base" \
+    --not-before "$sent_at" --timeout 120 "${mode[@]}")
   rc=$?
+  if [ "$rc" != 0 ] || [[ "$out" != *$'\n'*$'\n'* ]]; then
+    TOKEN=""
+    ko "$label mail to $USER_EMAIL read from the mailbox (exit $rc)"
+    return 1
+  fi
   TOKEN=${out%%$'\n'*}
   rest=${out#*$'\n'}
   kind=${rest%%$'\n'*}
   folder=${rest#*$'\n'}
   out=""
-  if [ "$rc" != 0 ] || [ "${#TOKEN}" != 43 ]; then
+  if [[ ! "$TOKEN" =~ ^[A-Za-z0-9_-]{43}$ ]] || [[ "$kind" != normal && "$kind" != junk ]] \
+      || [[ -z "$folder" || "$folder" == *$'\n'* || "$folder" == *"$TOKEN"* ]]; then
     TOKEN=""
-    ko "verification mail to $USER_EMAIL read from the mailbox (exit $rc)"
+    ko "$label mailbox response malformed"
     return 1
   fi
-  ok "verification mail to $USER_EMAIL read from $folder; link base $VERIFY_BASE (token withheld)"
+  ok "$label mail to $USER_EMAIL read from $folder; link base $base (token withheld)"
   if [ "$kind" = junk ]; then
-    echo "WARN  the verification mail was filed as spam ($folder)"
+    echo "WARN  the $label mail was filed as spam ($folder)"
   fi
 }
 
@@ -458,10 +471,34 @@ phase_account() {
   fi
 }
 
+phase_reset() {
+  local sent_at new_password reset_json
+  sent_at=$(date +%s)
+  post_secret "password reset requested" 202 /auth/password-reset \
+    "$(SMOKE_E="$USER_EMAIL" jq -nc '{email: env.SMOKE_E}')" || return 1
+  phase_mail "password reset" "$RESET_BASE" "$sent_at" || return 1
+
+  new_password="reset-smoke-${TS}-${RANDOM}!"
+  reset_json=$(SMOKE_T="$TOKEN" SMOKE_P="$new_password" jq -nc '{token: env.SMOKE_T, newPassword: env.SMOKE_P}') || {
+    ko "build password-reset confirmation"
+    return 1
+  }
+  post_secret "password reset confirmed" 200 /auth/password-reset/confirm "$reset_json" || return 1
+  post_secret "reset token reuse refused" 410 /auth/password-reset/confirm "$reset_json"
+  TOKEN=""
+  step_masked "old session revoked" 401 "$BASE/me" -H "@$HDR"
+  post_secret "old password refused" 401 /auth/login "$(login_json)"
+  USER_PW="$new_password"
+  post_secret "new password accepted" 200 /auth/login "$(login_json)"
+  : > "$BODY"
+}
+
 echo "== Signup smoke against $BASE (CTID $CTID) =="
 
 if phase_preflight && phase_signup && phase_mail && phase_verify; then
-  phase_account
+  if phase_account && [ "$FAIL" -eq 0 ] && [ "${PICKLE_SMOKE_PASSWORD_RESET:-0}" = 1 ]; then
+    phase_reset
+  fi
 fi
 
 TOTAL=$((PASS + FAIL))
