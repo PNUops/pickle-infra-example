@@ -19,6 +19,8 @@
 [개발·운영 배포 예시](runbooks/deploy-environments.md)를 따라요.
 
 캠퍼스 밖 SSH 연결은 외부 릴레이와 캠퍼스에서 연결한 WireGuard 터널을 거쳐요.
+같은 Lightsail 인스턴스에서 별도 서비스로 LLM HTTPS와 HTTP-01 챌린지를 중계할 수 있어요.
+[Lightsail 릴레이 구성](lightsail/README.md#llm-https와-인증서-갱신-중계)
 Proxmox 외의 GPU 노드와 백업 호스트도 각 런북에서 설치와 복구 범위를 확인해요.
 
 ## 주요 기능
@@ -417,8 +419,8 @@ DB 백업 테스트는 PBS 응답을 대신하는 메모리 객체로 snapshot �
 
 아래 표는 공개 예시에 사용하는 값이에요.
 합성 로그인 시험 도메인은 `staging.example.com`으로 치환해요. 플랫폼 DNS 런북의
-도메인과 NS 설정은 아래 표의 예시 이름을 사용해요. 그 밖의 기존 서비스 도메인은
-플랫폼이 사용하는 이름을 유지해요.
+도메인과 NS 설정, Lightsail LLM 릴레이 도메인은 아래 표의 예시 이름을 사용해요.
+그 밖의 기존 서비스 도메인은 플랫폼이 사용하는 이름을 유지해요.
 
 | 항목 | 이 레포지토리의 값 |
 |---|---|
@@ -428,6 +430,7 @@ DB 백업 테스트는 PBS 응답을 대신하는 메모리 객체로 snapshot �
 | 플랫폼 DNS 런북의 NS 집합 | `ns1.example.test`부터 `ns4.example.test`까지 |
 | 패스스루 대상 IP | `203.0.113.20` |
 | 외부 릴레이 공인 IP | `198.51.100.10` |
+| Lightsail LLM 릴레이 도메인 | `llm.example.ac.kr` |
 | 관리 SSH 포트 | `22` |
 | 시크릿 볼트 경로 | `$VAULT/` |
 | 플랫폼 브리지 대역 | `198.18.0.0/16` |

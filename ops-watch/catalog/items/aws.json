@@ -60,10 +60,10 @@
   {
     "id": "dns-llm", "host": "aws", "check": "dns", "every": 60, "group": "internal",
     "target": "LLM API 도메인 (llm.pcl.kr)",
-    "what": "학교 밖 DNS에서 LLM API 도메인이 학교 공인 주소를 가리키는지 확인해요.",
+    "what": "학교 밖 DNS에서 LLM API 도메인이 릴레이 공인 주소를 가리키는지 확인해요.",
     "impact": "도메인이 잘못되면 학생 코드가 LLM API에 접속하지 못해요.",
     "page_label": "LLM API 도메인",
-    "args": {"name": "llm.pcl.kr", "expected": ["203.0.113.10"]}
+    "args": {"name": "llm.pcl.kr", "expected": ["198.51.100.10"]}
   },
   {
     "id": "dns-ssh", "host": "aws", "check": "dns", "every": 60, "group": "internal",
