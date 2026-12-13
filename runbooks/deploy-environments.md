@@ -545,7 +545,51 @@ V139 이후 예전 API는 `chat`을 snapshot에서 빠뜨릴 수 있으므로 �
 `sshgw`, `proxy-agent`, `relay`는 이 workflow의 대상이 아니에요. 각자의 기존
 수동 절차와 별도 영향 검토를 따라요.
 
-## 개발 CI 키와 frozen receiver 준비
+## develop 자동 배포의 남은 연결
+
+배포 workflow는 `workflow_dispatch`만 받아요. API와 console의 `verify`는
+`develop` push도 검사하지만 배포 패키지 발행이나 다른 레포지토리 배포 요청을 하지 않아요.
+Verify 성공과 고정 receiver에 전달할 artifact는 서로 다른 입력이에요. 수동 deploy는
+선택한 source를 별도 build job에서 다시 검증하고 패키징해요. 같은 SHA를 다시 빌드해도
+내부 파일 digest가 달라지면 기존 receiver가 거부해요.
+
+자동화를 연결하기 전에 다음 항목을 함께 정해요.
+
+| 항목 | 현재 동작 | 필요한 입력 |
+|---|---|---|
+| 이벤트 | 수동 deploy만 실행 | develop 성공 run의 repository, branch, full SHA와 attempt를 검증하는 연결 방식 |
+| artifact | deploy job에서 새 빌드 | 검증한 동일 bytes와 build target, 내부 SHA/크기의 출처 |
+| 승인 | host manifest의 commit/digest pin | 후보마다 별도 승인할지, 승인된 bytes만 재전송할지 결정 |
+| 권한 | 개발 job은 전용 key만 주입 | 자동 요청에 허용할 대상·이벤트와 GitHub environment 보호 설정 |
+| 인수 | 인증과 receiver 호출을 따로 확인 | 실제 수신·apply 결과와 PID/artifact/health의 확인 |
+
+다른 레포지토리의 verify를 infra의 `workflow_run`으로 직접 구독할 수 있다고 가정하지 않아요.
+서비스가 `repository_dispatch`나 다른 workflow 실행을 요청하는 방식에는 해당 레포지토리의
+기존 `GITHUB_TOKEN`을 넘어서는 cross-repository 권한 검토가 필요해요.
+[GitHub token 범위](https://docs.github.com/en/actions/concepts/security/github_token)는
+workflow가 있는 레포지토리로 제한돼요. Infra가 읽기 전용으로
+완료 run을 조회해 후보를 만드는 방식은 서비스에 새 발신 자격을 두지 않아요. 어떤 방식이든
+오래된 run과 재실행 attempt, 동시에 바뀐 API/console 조합을 분리해 검증해야 해요.
+
+준비용 `scripts/dev-delivery-preflight.py`는 로컬 JSON과 artifact만 읽어요. Exact
+develop push verify, 같은 run/attempt의 development package, 내부 파일 SHA와 크기를
+확인하고 기존 `dev-deploy-receiver.py header`로 제공한 manifest의 승인 pin을 검사해요.
+Shell/SSH/HTTP와 receiver receive/execute를 호출하지 않아요. `package:null`이나 파일·pin
+불일치는 exit2, 잘못된 형식은 exit1이에요. 성공 시에도 action은 `check`인 header만
+표시하며 서버 호출 권한이나 metadata 진위를 부여하지 않아요.
+
+현재 보호를 유지하는 기본안은 성공 run에서 후보를 준비하고 실제 artifact의 commit/digest
+승인 뒤에 전용 receiver로 전달하는 방식이에요. 이미 승인된 동일 bytes만 자동 전달하는
+방식도 가능해요. 새 develop artifact까지 자동 승인하려면 승인 주체와 출처 검증, GitHub
+environment의 reviewer/branch 보호 및 host pin 갱신 권한을 별도로 결정해야 해요.
+이 도구나 workflow의 존재는 그 권한을 부여하지 않아요.
+
+## 개발 CI 키와 frozen receiver의 초기 준비 (2026-10-13 기록)
+
+아래 등록 전 상태는 당시 준비 기록이에요. 2026-10-28에는 전용 개발 key와 NetBird
+등록 자격이 GitHub에 추가됐고, 이후 수동 dev 배포에서 fixed receiver 전송 성공 기록도
+있어요. 현재 미결을 키 부재나 receiver 호출 이력 부재로 해석하지 않아요. 새 자동 이벤트,
+검증한 artifact 출처와 신규 source/digest의 승인 연결을 따로 정해야 해요.
 
 개발 호스트에 고정 receiver·tool·digest pin과 신규 제한 key row를 설치하고 호스트 내부 실제 check 및 명령·digest 거부를 검증했습니다. Key의 추가 custody와 GitHub secret 등록은 미완료이며 외부 CI 연결을 검증했다고 표현하지 않습니다.
 `dev-deploy-receiver.py`는 root 보호 고정 설정과 설치한 `deploy-environment.py`의 SHA를
@@ -636,4 +680,4 @@ Pin 갱신은 실제 배포할 artifact의 hash와 source provenance, 필요한 
 Tool/receiver 코드가 변경되면 새 SHA의 독립 검토와 설치 config pin을 대조하며, 기존 SSH
 authorized row bytes를 보존한 CAS 절차로 필요한 변경만 적용해요.
 
-최종 갱신: 2026-11-08
+최종 갱신: 2026-12-14 (자동 연결 비실행 조사)
