@@ -402,6 +402,27 @@ PVE 호스트에 접속하거나 컨테이너를 만들지 않아요.
 DB 백업 테스트는 PBS 응답을 대신하는 메모리 객체로 snapshot 누락, 복원 대조 실패,
 조회 지연과 알림 재시도를 확인해요. 실제 DB/PBS/SMTP 접속과 서비스 복구는 별도 시험이에요.
 
+## 개발 배포 후보의 로컬 검사
+
+`scripts/dev-delivery-preflight.py`는 verify metadata와 실제 배포 파일을 지정한
+dev 승인 manifest의 commit, SHA, 크기와 비교해요. 네트워크나 SSH에 연결하지 않아요.
+고정 receiver의 header 검사만 재사용하며, `check`를 서버에서 실행하거나 staging 파일을
+만들지 않아요. 현재 자동 이벤트를 켜거나 새 artifact의 승인을 추가하는 도구가 아니에요.
+
+```bash
+python3 -B scripts/dev-delivery-preflight.py \
+  --evidence candidate.json --manifest approved-dev.json \
+  --receiver-config config/dev-deploy-receiver.json --artifact artifact.jar
+```
+
+입력 형식은 [후보 metadata 예시](config/dev-delivery-evidence.example.json)를 참고해요.
+`package`가 없으면 exit2로 중단해요. Package에는 repository와 verify run ID/attempt,
+source SHA, target, development build 선택, 파일 이름과 내부 파일 SHA/크기,
+Actions artifact ID를 기록해요. GitHub artifact ZIP의 digest를 내부 JAR나 tar SHA로
+대신하지 않아요. 성공 결과도 제공한 로컬 자료의 일치만 뜻하며 GitHub metadata의 인증,
+실제 host manifest의 최신성이나 배포 권한을 보증하지 않아요. 상세 경계는
+[배포 런북](runbooks/deploy-environments.md#develop-자동-배포의-남은-연결)에 있어요.
+
 ## 서비스 레포지토리의 develop 브랜치와의 관계
 
 서비스 레포지토리(api, console, llm-gateway, sshgw, proxy-agent, relay-agent)는 `develop`

@@ -45,6 +45,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/tests/test_prepare_dev_deploy_key.p
 PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/tests/test_ci_netbird.py
 PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/tests/test_check_ci_ssh.py
 PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/tests/test_dev_deploy_receiver.py
+PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/tests/test_dev_delivery_preflight.py
 PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/tests/test_verify_production_backup.py
 PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/tests/test_signup_mailbox.py
 PYTHONDONTWRITEBYTECODE=1 python3 -B ops-watch/tests/test_core.py

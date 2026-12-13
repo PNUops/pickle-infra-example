@@ -1,0 +1,16 @@
+{
+  "target": "api",
+  "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "verify": {
+    "repository": "PNUops/pickle-api",
+    "path": ".github/workflows/verify.yml",
+    "id": 1,
+    "run_attempt": 1,
+    "event": "push",
+    "head_branch": "develop",
+    "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "status": "completed",
+    "conclusion": "success"
+  },
+  "package": null
+}
