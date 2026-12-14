@@ -570,6 +570,105 @@ custody와 GitHub secret 등록은 별도 절차이며 이 TLS 백업을 설정�
 
 최종 갱신: 2026-11-13
 
+## 워크플로 알림 후보
+
+CI 알림 후보 라이브러리 `ops-watch/opswatch/workflow_alerts.py`는 주입한 허용 목록과
+실행 메타데이터로 integration push의 검증 실패와 재통과를 판정해요. 입력 인증은
+호출자가 별도 port로 제공하며 기본값은 차단이에요. JSON 형식이나 신뢰를 주장하는
+필드는 인증 근거가 아니에요. 전용 private JSON과 파일 잠금으로 cursor와 outbox를
+함께 저장하고 기존 감시 상태와 분리해요. 저장 실패나 용량 상한에서는 사건을 버리거나
+cursor만 전진하지 않아요. 전달이 미확인인 기록은 보존하며 자동 재발신하지 않아요.
+새 경로는 GET Webhook with Token으로 현재 webhook ID와 지정 channel ID를 먼저
+대조해요. 읽기 실패나 불일치에서는 POST하지 않아요. GET 뒤에는 주입한 admission
+port로 현재 source·binding 허용 여부를 다시 확인하고 POST해요. ACK의 message ID와
+channel ID도 대조하며, GET과 POST 사이에 목적지가 바뀐 결과는 UNCERTAIN으로 보존해요.
+이 검사는 두 요청 사이의 변경 가능성을 완전히 없애지는 않아요. Channel을 지정하지
+않은 기존 monitoring 호출은 POST 한 번을 유지해요.
+
+새 JSON adapter는 admission port도 기본 차단해요. 한 번에 최대 두 메시지를 처리하고,
+각 GET과 POST를 합쳐 Discord HTTP 요청은 최대 네 번이에요. 요청별 timeout은 15초이고 응답은
+64 KiB까지 읽어요. 요청 수 제한은 전체 실행의 절대 마감시간을 뜻하지 않아요.
+Rate limit 대기는 소수 초를 유지하고 boolean·음수·무한값을 거부해요. POST 전 읽기
+실패와 POST 뒤 응답 미확인은 서로 다른 결과로 보존해요.
+
+이 모듈은 수집기, CLI, timer와 자격증명 로딩에 연결되지 않아요. 실제 레포지토리나
+채널도 등록하지 않아요. 기존 감시 실행 경로는 그대로예요. 합성 메타데이터와 임시
+파일, 대체 전송 객체를 쓰는 시험은 아래 명령으로 실행해요.
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 -B ops-watch/tests/test_workflow_alerts.py
+```
+
+선택형 `ops-watch/opswatch/workflow_reader.py`는 허용한 repository/workflow ID와
+`main`·`develop`의 push 실행만 읽는 요청을 구성해요. API version은 `2026-03-10`이고
+필요한 저장소 권한은 Actions 읽기예요. Token 제공, HTTP transport와 응답 출처 인증은
+모두 별도 주입 port이며 기본값은 차단이에요. Credential을 환경 변수나 파일에서 자동 로딩하지 않고
+CLI·스케줄도 등록하지 않아요. Transport는 고정 `api.github.com` HTTPS,
+TLS 검증, proxy·redirect 금지, 요청별 15초와 응답 2 MiB 제한 계약을 지켜야 해요.
+응답의 effective route도 구성한 요청과 일치해야 하며 JSON의 신뢰 주장은 인증이 아니에요.
+
+페이지 Link는 허용 host/path/filter와 다음 순번만 검증하고 요청은 직접 구성해요.
+실행 목록 뒤 exact attempt와 해당 attempt의 jobs를 읽고 안정성을 재조회해요.
+추가 job의 원문과 제목·작성자·로그·artifact URL은 보관하거나 따라 읽지 않아요.
+선택한 source의 모든 페이지가 완전해야 batch를 발급하고 cursor와 outbox를 한 번에
+저장해요. 실패·부분 페이지·count나 순서 변화·상한 초과에서는 해당 source 전체를
+보류해요. 다른 허용 source는 따로 처리할 수 있어요. 조회 창은 명시한 UTC
+`created_after`로 좁힐 수 있으며 자동 cutoff나 이력 backfill은 제공하지 않아요.
+Batch는 메모리에서 발급한 정확한 정규화 실행만 인증해요. 직렬화한 JSON이나 임의
+실행을 섞은 자료는 그 인증을 대신하지 않아요. 가상 응답 시험은 아래 명령으로 실행해요.
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 -B ops-watch/tests/test_workflow_reader.py
+```
+
+`ops-watch/opswatch/workflow_transport.py`의 `ActionsTransport(selection, credential)`는
+명시적으로 제공한 credential을 이 읽기 경로에 연결해요. Opener는 첫 요청에서만
+만들고 strict TLS·proxy/redirect 금지, 선택한 세 GET route와 query·header 허용 목록을
+검사해요. 이 객체의 `token_provider`와 `authenticate_response`를 reader에 명시해서
+주입해요. 응답 출처 port는 해당 객체가 직접 얻은 요청·응답 쌍만 한 번 인증하며,
+임의 JSON이나 변조한 응답을 인증하지 않아요. 기본 실행이나 실제 source 등록은 없어요.
+
+Transport 객체 전체는 기본 30초의 monotonic budget을 공유해요. 요청별 socket timeout은
+남은 budget과 15초 중 작은 값이며, bounded `read1`과 지원되는 socket의 남은 timeout을
+사용해요. 설정·open·read 사이에도 budget을 검사해요. 이미 막힌 DNS·OS 호출이나
+`read1`을 제공하지 않는 I/O를 강제로 중단하는 절대 마감시간은 아니에요. 늦게 반환한
+결과도 budget을 넘으면 폐기해요. 실패에는 credential이나 비공개 route를 복사하지 않아요.
+실제 조회 없이 opener 대체 객체로 검증하는 명령은 아래와 같아요.
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 -B ops-watch/tests/test_workflow_transport.py
+```
+
+실제 적용 게시 후보는 `ops-watch/opswatch/deployment_evidence.py`에서 별도로 판정해요.
+선택한 operation과 attempt, 환경, target, 서비스와 도구 commit, script digest를
+실제 runtime·health 관측과 대조해요. Build manifest는 서비스 commit과 입력 bundle
+digest를 기대 runtime 종류와 digest에 연결해요. API의 입력 JAR는 실행 JAR와
+같지만 gateway tar와 실행 binary, console tar와 공개 index는 서로 다른 digest예요.
+고정 alias와 환경, 확인된 적용·복원 단계만 본문에 사용하며 commit 표시는 별도
+binding 선택이에요. 수동 적용도 GitHub run 없이 독립 operation으로 표현해요.
+
+소스와 build manifest의 신뢰는 각각 별도 검증 port가 확인해야 해요. JSON 형식이나
+`success`·`source_verified` 같은 자기 주장은 인증과 배포 권한을 만들지 않아요.
+Runtime 확인 뒤 해당 runtime의 health를 관측해야 하며 두 관측 모두 허용된 나이
+안에 있어야 해요. 소스 검증 port는 health가 같은 선택 runtime에 속하는지도
+독립적으로 확인해야 해요. 시각의 순서와 인증된 필드만으로 이 관계가 증명되지는 않아요.
+기본값은 게시 후보 없음이에요. Check/preflight·workflow 성공·파일 복원만으로는
+적용이나 복원을 확인하지 않아요. `capture_after_operation`은 기존 성공 receipt와
+명시한 관찰 port를 연결해요. 이미 끝난 operation을 대상으로 runtime 확인, health,
+runtime 재확인 순서로 관측하고 앞뒤 identity와 digest가 같은지 검사해요. 기존
+`write_receipt`를 guest 대체 객체로 호출해 만든 JSON과 이 관찰 경로를 합성 시험에서
+연결해요. 배포를 실행하거나 함수 이름과 성공 JSON만으로 적용을 증명하지 않아요.
+
+소스 검증 port는 실제 operation·도구 identity와 health/runtime 관계를 독립 확인해야 해요.
+기존 성공 receipt만으로는 필요한 관측과 provenance가 부족해 게시를 시작할 수 없어요.
+기존 도구의 health 뒤 hash 확인도 이 관측 계약의 증거는 아니에요. 실제 관찰 port가
+계약을 충족해야 하며 현재 수집·발신·enqueue나 배포 경로에는 연결되지 않아요.
+합성 검증은 아래 명령으로 실행해요.
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 -B ops-watch/tests/test_deployment_evidence.py
+```
+
 ## 전체 아키텍처
 
 <!-- arch:begin -->
