@@ -7,6 +7,7 @@ is worse than a missing confirmation. A 429 is honoured for the whole webhook.
 from __future__ import annotations
 
 import json
+import math
 import re
 import socket
 import ssl
@@ -32,12 +33,83 @@ def load_webhook(path):
     return value
 
 
-def send(webhook, payload, *, opener=None):
+def acknowledge(message, *, expected_channel_id=None):
+    """Validate an acknowledgement, optionally against a caller-owned binding."""
+    if expected_channel_id is not None and (
+            not isinstance(expected_channel_id, str) or not re.fullmatch(r'[0-9]{16,22}', expected_channel_id)):
+        return {'delivery': 'UNCERTAIN', 'code': 'CHANNEL_UNCONFIRMED'}
+    message_id = message.get('id') if isinstance(message, dict) else None
+    if not isinstance(message_id, str) or not re.fullmatch(r'[0-9]{16,22}', message_id):
+        return {'delivery': 'UNCERTAIN', 'code': 'NO_MESSAGE_ID'}
+    if expected_channel_id is not None and message.get('channel_id') != expected_channel_id:
+        return {'delivery': 'UNCERTAIN', 'code': 'CHANNEL_UNCONFIRMED'}
+    return {'delivery': 'SENT', 'code': 'ACKNOWLEDGED', 'message_id': message_id}
+
+
+def rate_limit(error):
+    """Keep fractional retry delays and reject boolean or nonfinite values."""
+    try:
+        body = error.read(65537)
+        if len(body) > 65536:
+            raise ValueError
+        delay = json.loads(body)['retry_after']
+        if type(delay) not in (int, float) or not 0 <= delay <= 3600 or not math.isfinite(delay):
+            raise ValueError
+        return {'delivery': 'PENDING', 'code': 'RATE_LIMITED', 'retry_after': max(0.001, float(delay))}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {'delivery': 'FAILED', 'code': 'INVALID_RATE_LIMIT'}
+
+
+def preflight(webhook, expected_channel_id, opener):
+    """A failed read is known to precede any message submission."""
+    if (not isinstance(webhook, str) or not WEBHOOK.fullmatch(webhook)
+            or not isinstance(expected_channel_id, str) or not re.fullmatch(r'[0-9]{16,22}', expected_channel_id)):
+        raise OpsError('webhook binding is not acceptable')
+    request = urllib.request.Request(webhook, headers={'User-Agent': 'PickleOpsWatch/1'}, method='GET')
+    try:
+        with opener.open(request, timeout=15) as response:
+            body = response.read(65537)
+            if response.status != 200 or len(body) > 65536:
+                return {'delivery': 'FAILED', 'code': 'PREFLIGHT_UNCONFIRMED'}
+            value = json.loads(body)
+            if (not isinstance(value, dict) or value.get('id') != webhook.split('/')[-2]
+                    or value.get('channel_id') != expected_channel_id):
+                return {'delivery': 'FAILED', 'code': 'PREFLIGHT_UNCONFIRMED'}
+    except urllib.error.HTTPError as error:
+        try:
+            if error.code == 429:
+                return rate_limit(error)
+            return {'delivery': 'PENDING' if error.code >= 500 else 'FAILED',
+                    'code': 'PREFLIGHT_UNAVAILABLE' if error.code >= 500 else 'PREFLIGHT_UNCONFIRMED'}
+        finally:
+            error.close()
+    except (urllib.error.URLError, OSError):
+        return {'delivery': 'PENDING', 'code': 'PREFLIGHT_UNAVAILABLE'}
+    except (ValueError, TypeError):
+        return {'delivery': 'FAILED', 'code': 'PREFLIGHT_UNCONFIRMED'}
+    return None
+
+
+def send(webhook, payload, *, opener=None, expected_channel_id=None, before_post=None):
     """Return a fixed outcome dict; an exception text could contain the secret URL."""
     if not WEBHOOK.fullmatch(webhook):
         raise OpsError('webhook format is not acceptable')
+    if expected_channel_id is not None and (
+            not isinstance(expected_channel_id, str) or not re.fullmatch(r'[0-9]{16,22}', expected_channel_id)):
+        raise OpsError('channel binding is not acceptable')
     opener = opener or urllib.request.build_opener(
         urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ssl.create_default_context()), _NoRedirect())
+    if expected_channel_id is not None:
+        outcome = preflight(webhook, expected_channel_id, opener)
+        if outcome is not None:
+            return outcome
+        if before_post is not None:
+            try:
+                admitted = before_post() is True
+            except Exception:
+                admitted = False
+            if not admitted:
+                return {'delivery': 'FAILED', 'code': 'ADMISSION_REJECTED'}
     payload = dict(payload, allowed_mentions={'parse': []})
     request = urllib.request.Request(webhook + '?wait=true', data=json.dumps(payload, ensure_ascii=False).encode(),
                                      headers={'Content-Type': 'application/json', 'User-Agent': 'PickleOpsWatch/1'},
@@ -48,20 +120,11 @@ def send(webhook, payload, *, opener=None):
             if response.status != 200 or len(body) > 65536:
                 return {'delivery': 'UNCERTAIN', 'code': 'INVALID_SUCCESS'}
             message = json.loads(body)
-            message_id = message.get('id') if isinstance(message, dict) else None
-            if not isinstance(message_id, str) or not re.fullmatch(r'[0-9]{16,22}', message_id):
-                return {'delivery': 'UNCERTAIN', 'code': 'NO_MESSAGE_ID'}
-            return {'delivery': 'SENT', 'code': 'ACKNOWLEDGED', 'message_id': message_id}
+            return acknowledge(message, expected_channel_id=expected_channel_id)
     except urllib.error.HTTPError as error:
         try:
             if error.code == 429:
-                try:
-                    delay = float(json.loads(error.read(65537))['retry_after'])
-                    if not 0 <= delay <= 3600:
-                        raise ValueError
-                    return {'delivery': 'PENDING', 'code': 'RATE_LIMITED', 'retry_after': max(1.0, delay)}
-                except (OSError, ValueError, KeyError, TypeError):
-                    return {'delivery': 'FAILED', 'code': 'INVALID_RATE_LIMIT'}
+                return rate_limit(error)
             if 400 <= error.code < 500:
                 return {'delivery': 'FAILED', 'code': 'REJECTED'}
             return {'delivery': 'UNCERTAIN', 'code': 'HTTP_UNCONFIRMED'}
@@ -78,8 +141,10 @@ def send(webhook, payload, *, opener=None):
         return {'delivery': 'UNCERTAIN', 'code': 'RESPONSE_UNKNOWN'}
 
 
-def dispatch(store, webhook, now, *, sender=send):
+def dispatch(store, webhook, now, *, sender=send, send_limit=REQUESTS_PER_RUN):
     """Send pending messages, at most a few requests per run."""
+    if type(send_limit) is not int or not 1 <= send_limit <= REQUESTS_PER_RUN:
+        raise OpsError('delivery budget is not acceptable')
     for row in store.outbox(['ATTEMPTED']):
         store.update_outbox(row['id'], delivery='UNCERTAIN', code='INTERRUPTED')
     if (store.meta('webhook_retry_after') or 0) > now:
@@ -89,7 +154,7 @@ def dispatch(store, webhook, now, *, sender=send):
     for row in store.outbox(['PENDING']):
         if row['next_attempt'] > now:
             continue
-        if requests >= REQUESTS_PER_RUN:
+        if requests >= send_limit:
             break
         attempts = row['attempts'] + 1
         store.update_outbox(row['id'], delivery='ATTEMPTED', attempts=attempts)
