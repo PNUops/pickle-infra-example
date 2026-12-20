@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mapfile -t scripts < <(find . -name '*.sh' -not -path './.git/*')
 shellcheck "${scripts[@]}"
+python3 -B scripts/tests/test_nginx_proof_prestart.py
 PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/tests/test_inference_metrics.py
 PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/tests/test_observation_spool.py
 PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/tests/test_inference_observations.py

@@ -32,7 +32,9 @@ CPU_DROPIN = '90-pickle-cpu-isolation.conf'
 REVIEWED_KERNELS = ('7.0.14-15-pve', '7.0.14-32-pve')
 EXISTING_DROPINS = {'pve-guests.service': {
     'example-production-network.conf':
-        '4bd160888cfc1743de5f7fd89b59b9dbba37ddd10080506fd03b95a0868e587e'}}
+        '4bd160888cfc1743de5f7fd89b59b9dbba37ddd10080506fd03b95a0868e587e',
+    '95-pickle-serial-guest-start.conf':
+        'c0c973e02c4e76879b0eeb349e24199d578c3fbea63ca895e3121b826930d6ee'}}
 CODE_PATHS = ('/usr/share/perl5/PVE/QemuServer.pm', '/usr/share/perl5/PVE/API2/Qemu.pm',
               '/usr/share/perl5/PVE/GuestHelpers.pm', '/usr/share/perl5/PVE/LXC.pm',
               '/usr/share/perl5/PVE/LXC/Config.pm', '/usr/share/perl5/PVE/Service/pvestatd.pm')
@@ -383,7 +385,7 @@ def qemu_inventory():
 
 
 def permitted_existing_dropins(report):
-    """Admit only the pinned network dependency; never rewrite it."""
+    """Admit the pinned boot drop-ins and preserve their custody."""
     controls = report.get('systemd_dropins')
     metadata = report.get('systemd_dropin_metadata')
     need(type(controls) is dict and set(controls) == set(DROPIN_GROUPS) and
@@ -532,19 +534,25 @@ def verify(c, report, *, fresh=True, authority_sha256):
             expected = masks['platform_cts'][str(g['vmid'])]
             need(g['cpuset'] is not None and cpus(g['cpuset']) == cpus(expected), 'CT explicit mask differs')
             if g['status'] == 'running':
-                for name in ('lxc/' + str(g['vmid']), 'lxc/' + str(g['vmid']) + '/ns'):
-                    need(name in groups and cpus(groups[name]['cpuset.cpus.effective'] or '') == cpus(expected),
+                parent = 'lxc/' + str(g['vmid'])
+                for name in (parent, parent + '/ns'):
+                    if name not in groups:
+                        raise CensusChanged('A running CT cgroup is missing during collection')
+                    need(cpus(groups[name]['cpuset.cpus.effective'] or '') == cpus(expected),
                          'Running CT payload mask differs')
-                need(groups['lxc/' + str(g['vmid'])]['thread_cpu_sets'] and
-                     all(cpus(x) <= cpus(expected) for x in groups['lxc/' + str(g['vmid'])]['thread_cpu_sets']),
+                threads = groups[parent]['thread_cpu_sets']
+                if not threads:
+                    raise CensusChanged('A running CT has no observed threads')
+                need(all(cpus(x) <= cpus(expected) for x in threads),
                      'CT thread affinity escapes its assigned mask')
     need(all(cpus(x) <= cpus(masks['student']) for x in groups['qemu.slice']['thread_cpu_sets']),
          'QEMU thread affinity escapes the student mask')
     inventory = report['inventory']
     running = sorted(g['vmid'] for g in report['guests'] if g['kind'] == 'qemu' and g['status'] == 'running')
-    need(inventory['scope_vmids'] == running == inventory['qemu_process_vmids'] and
-         inventory['vhost_scan_complete'] is True and inventory['thread_scan_complete'] is True,
-         'QEMU scope/process/native guest census differs')
+    need(inventory['vhost_scan_complete'] is True and inventory['thread_scan_complete'] is True,
+         'QEMU scope/process/native guest census is incomplete')
+    if inventory['scope_vmids'] != running or inventory['qemu_process_vmids'] != running:
+        raise CensusChanged('QEMU scope/process/native guest census differs')
     tids, represented = set(), set()
     for thread in inventory['threads']:
         need(type(thread['tid']) is int and 0 < thread['tid'] <= 2147483647 and thread['tid'] not in tids and
@@ -1024,8 +1032,12 @@ def native_start(c, kind, vmid):
     installed_custody(c)
     need(command(['systemctl','is-active','pickle-cpu-isolation.service']).strip()=='active',
          'Persistent CPU unit is not active')
-    report = observe(c)
-    proof = verify(c, report, authority_sha256=sha(read(POLICY_PATH.parent / 'authority.json', protected=True)))
+    def prove_current_state():
+        report = observe(c)
+        proof = verify(c, report, authority_sha256=sha(read(POLICY_PATH.parent / 'authority.json', protected=True)))
+        return report, proof
+
+    report, proof = retry_census(prove_current_state)
     if kind == 'lxc':
         need(vmid in {x['vmid'] for x in c['platform_cts']}, 'Only classified platform CTs may start')
     else:
@@ -1039,10 +1051,10 @@ def native_start(c, kind, vmid):
                  'QEMU caller is not enrolled')
 
 
-def observe_boot(c):
+def retry_census(operation, *args):
     for attempt in range(BOOT_CENSUS_ATTEMPTS):
         try:
-            return observe(c)
+            return operation(*args)
         except CensusChanged:
             if attempt == BOOT_CENSUS_ATTEMPTS - 1:
                 raise
@@ -1058,7 +1070,7 @@ def boot_apply(c):
     need((previous / 'installation-complete.json').is_file() and
          not (previous / 'installation-incomplete.json').exists(),
          'Incomplete initial install is not replayable at boot')
-    report = observe_boot(c)
+    report = retry_census(observe, c)
     validate_observation(c, report)
     attempt = Path('/var/lib') / ('pickle-cpu-isolation-boot-' + report['boot_id'])
     trusted_directory(attempt.parent)
@@ -1072,7 +1084,7 @@ def boot_apply(c):
 
     try:
         apply_parents(c, authorization_check=initial_authorization if initial else None)
-        final = observe_boot(c)
+        final = retry_census(observe, c)
         result = verify(c, final, authority_sha256=record['authority_sha256'])
         if initial:
             initial_authorization()

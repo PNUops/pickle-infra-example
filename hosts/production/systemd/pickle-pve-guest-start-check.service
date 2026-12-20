@@ -1,0 +1,7 @@
+[Unit]
+Description=Verify serial Proxmox guest startup
+After=pve-guests.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/libexec/example-production-network/lib/pve_guest_start.py check
