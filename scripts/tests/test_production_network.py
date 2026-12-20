@@ -14,6 +14,7 @@ from unittest.mock import call, patch
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS / "lib"))
+import pve_guest_start as guest_start
 from production_network import NetBirdMarkNotReady, firewall_plan, nft_filter_rule, nft_guard_text, parse_netbird_accept_mark, validate_config, validate_sdn_inventory
 
 CONFIG = {
@@ -347,12 +348,45 @@ class ProductionNetworkTests(unittest.TestCase):
             'ready', 'current', 'local',
             ['systemctl', 'show', 'pve-guests.service', '-p', 'ActiveState',
              '-p', 'ExecMainStartTimestampMonotonic'],
-            ['pvesh', '--nooutput', 'create', '/nodes/localhost/startall']])
+            ('/usr/bin/pvesh', '--nooutput', 'create', '/nodes/localhost/startall',
+             '--max-workers', '1')])
         self.assertFalse(any(isinstance(call, list) and 'start' in call for call in calls))
         self.assertEqual([timeout for timeout in timeouts if timeout is not None],
                          [module.GUEST_START_DELAY_TIMEOUT, module.GUEST_STARTALL_TIMEOUT])
         self.assertEqual(state['guest_start_recovery']['status'], 'COMPLETED')
         self.assertEqual(state['guest_start_recovery']['boot_id'], 'new-boot')
+
+    def test_native_start_failure_is_visible_when_bulk_command_exits_zero(self):
+        module = load_script('production-network')
+        worker = subprocess.CompletedProcess([], 0, '',
+            'Starting CT 202\nStarting CT 202 failed: cpu isolation precondition\n'
+            'Starting VM 100001\nStarting VM 100002\n')
+        inventory = [
+            subprocess.CompletedProcess([], 0, '[{"vmid":100001,"status":"running"}]', ''),
+            subprocess.CompletedProcess([], 0, '[{"vmid":202,"status":"running"}]', ''),
+        ]
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(guest_start, 'RESULT', Path(tmp) / 'result.json'), \
+             patch.object(guest_start.subprocess, 'run', return_value=worker) as run, \
+             patch.object(guest_start, 'run_cli', side_effect=inventory), \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            guest_start.boot()
+            run.assert_called_once_with(module.START_COMMAND, capture_output=True, text=True)
+            self.assertEqual(guest_start.check(), 1)
+            self.assertEqual(json.loads(guest_start.RESULT.read_text()), {
+                'command_ok': True, 'verified': True, 'failed_vmids': [202, 100002]})
+
+    def test_native_start_warning_without_guest_id_is_not_reported_as_healthy(self):
+        with patch.object(guest_start, 'run_cli') as run:
+            output = subprocess.CompletedProcess([], 0, 'could not determine running state\n', '')
+            with self.assertRaisesRegex(RuntimeError, 'unexpected Proxmox startup output'):
+                guest_start.stopped_guests(output, run)
+            output = subprocess.CompletedProcess([], 0, '',
+                "waiting for quorum ...\ngot quorum\nremoved left over backup lock from '100001'!\nTASK OK\n")
+            self.assertEqual(guest_start.stopped_guests(output, run), [])
+            output = subprocess.CompletedProcess([], 0, '', '')
+            self.assertEqual(guest_start.stopped_guests(output, run), [])
+            run.assert_not_called()
 
     def test_start_guests_refuses_uncommitted_or_failed_validation(self):
         module = load_script('production-network')
@@ -526,6 +560,17 @@ class ProductionNetworkTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'after 1 attempts in 0.500s'):
                 module.wait_for_accept_mark(expected, {})
         sleep.assert_not_called()
+
+    def test_runtime_rollback_removes_every_installed_entry_point_and_library(self):
+        module = load_script('production-network')
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = Path(tmp) / 'runtime'
+            config = Path(tmp) / 'settings.json'
+            with patch.object(module, 'RUNTIME', runtime), patch.object(module, 'CONFIG', config):
+                module.install_runtime(CONFIG)
+                self.assertTrue((runtime / 'lib/pve_guest_start.py').is_file())
+                module.remove_runtime()
+            self.assertFalse(runtime.exists())
 
     def test_successful_rollback_disarms_only_its_timer_after_verification(self):
         module = load_script('production-network')

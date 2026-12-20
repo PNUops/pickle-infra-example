@@ -19,6 +19,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).parent / "lib"))
 sys.dont_write_bytecode = True
+from pve_guest_start import START_COMMAND, stopped_guests
 from production_network import CHAINS, NetBirdMarkNotReady, firewall_plan, nft_guard_text, parse_netbird_accept_mark, validate_config
 
 BASE = Path("/var/lib/example-production-network")
@@ -36,6 +37,8 @@ MARK_READY_INTERVAL = 0.25
 STARTUP_WAIT_INTERVAL = 1.0
 GUEST_START_DELAY_TIMEOUT = 120
 GUEST_STARTALL_TIMEOUT = 600
+RUNTIME_ENTRY_POINTS = ("production-network.py", "apply-production-network.sh")
+RUNTIME_LIBRARIES = ("production_network.py", "pve_guest_start.py")
 HOOKS = {"raw": ("raw", "PREROUTING"), "mangle": ("mangle", "PREROUTING"),
          "input": ("filter", "INPUT"), "forward": ("filter", "FORWARD"),
          "nat": ("nat", "POSTROUTING"), "dnat": ("nat", "PREROUTING")}
@@ -511,13 +514,23 @@ def install_runtime(config):
     source = Path(__file__).parent
     RUNTIME.mkdir(parents=True, exist_ok=False)
     (RUNTIME / "lib").mkdir()
-    for name in ("production-network.py", "apply-production-network.sh"):
+    for name in RUNTIME_ENTRY_POINTS:
         shutil.copyfile(source / name, RUNTIME / name)
         (RUNTIME / name).chmod(0o755)
-    shutil.copyfile(source / "lib/production_network.py", RUNTIME / "lib/production_network.py")
-    (RUNTIME / "lib/production_network.py").chmod(0o644)
+    for name in RUNTIME_LIBRARIES:
+        shutil.copyfile(source / "lib" / name, RUNTIME / "lib" / name)
+        (RUNTIME / "lib" / name).chmod(0o644)
     CONFIG.parent.mkdir(parents=True, exist_ok=True)
     write_json(CONFIG, config)
+
+
+def remove_runtime():
+    for name in RUNTIME_ENTRY_POINTS:
+        (RUNTIME / name).unlink()
+    for name in RUNTIME_LIBRARIES:
+        (RUNTIME / "lib" / name).unlink()
+    (RUNTIME / "lib").rmdir()
+    RUNTIME.rmdir()
 
 
 def install_boot_unit():
@@ -611,14 +624,16 @@ def start_guests(config, node, state):
         "status": "STARTING", "boot_id": boot_id, "started_at": time.time()}
     write_json(STATE, state)
     try:
-        run(["pvesh", "--nooutput", "create", "/nodes/localhost/startall"],
-            timeout=GUEST_STARTALL_TIMEOUT)
-    except (RuntimeError, subprocess.TimeoutExpired) as error:
+        result = run(START_COMMAND, timeout=GUEST_STARTALL_TIMEOUT)
+        failures = stopped_guests(result, run)
+        if failures:
+            raise RuntimeError(f"Proxmox guest startup failed for VMIDs {failures}")
+    except (RuntimeError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as error:
         state["guest_start_recovery"] = {
             "status": "UNKNOWN", "started_at": state["guest_start_recovery"]["started_at"],
             "boot_id": boot_id, "failed_at": time.time(), "error_type": type(error).__name__}
         write_json(STATE, state)
-        raise RuntimeError("guest start outcome is unknown; inspect PVE state and do not retry automatically") from error
+        raise RuntimeError("guest start outcome is unknown; inspect PVE tasks and guest state before retrying") from error
     state["guest_start_recovery"] = {
         "status": "COMPLETED", "started_at": state["guest_start_recovery"]["started_at"],
         "boot_id": boot_id, "completed_at": time.time()}
@@ -807,10 +822,7 @@ def main():
         write_json(STATE, state)
         write_json(Path(state["backup_dir"]) / "production-network-rollback.json", state)
         CONFIG.unlink()
-        for path in (RUNTIME / "production-network.py", RUNTIME / "apply-production-network.sh", RUNTIME / "lib/production_network.py"):
-            path.unlink()
-        (RUNTIME / "lib").rmdir()
-        RUNTIME.rmdir()
+        remove_runtime()
         print("Node rollback complete; remove only the owned cluster SDN objects separately while both nodes are quorate.")
 
 

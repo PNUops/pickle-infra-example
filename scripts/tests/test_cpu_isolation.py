@@ -230,6 +230,47 @@ class CpuIsolationTests(unittest.TestCase):
             incoming.assert_not_called()
             self.assertEqual(custody.call_count, 5)
 
+    def test_pre_start_retries_census_disagreement_and_refuses_wrong_masks(self):
+        config = policy()
+        for kind, vmid in (('lxc', 200), ('qemu', 100001)):
+            steady = observation(config)
+            unstable = copy.deepcopy(steady)
+            unstable['inventory']['scope_vmids'] = []
+            unsafe = copy.deepcopy(steady)
+            unsafe['cgroups']['qemu.slice']['cpuset.cpus.effective'] = '0,1'
+            with self.subTest(kind=kind), patch.object(c, 'installed_custody') as custody, \
+                 patch.object(c, 'command', return_value='active'), \
+                 patch.object(c, 'read', return_value=b'protected authority'), \
+                 patch.dict(c.os.environ, {'PVE_MIGRATED_FROM': ''}), \
+                 patch.object(c.time, 'sleep') as wait, \
+                 patch.object(c, 'observe', side_effect=[unstable, steady]) as observe:
+                c.native_start(config, kind, vmid)
+                self.assertEqual(observe.call_count, 2)
+                wait.assert_called_once()
+                custody.assert_called_once()
+                observe.reset_mock()
+                wait.reset_mock()
+                observe.side_effect = [unsafe]
+                with self.assertRaisesRegex(c.IsolationError, 'Parent CPU inheritance'):
+                    c.native_start(config, kind, vmid)
+                observe.assert_called_once()
+                wait.assert_not_called()
+                observe.reset_mock()
+                observe.side_effect = [unstable] * c.BOOT_CENSUS_ATTEMPTS
+                with self.assertRaises(c.CensusChanged):
+                    c.native_start(config, kind, vmid)
+                self.assertEqual(observe.call_count, c.BOOT_CENSUS_ATTEMPTS)
+
+    def test_serial_guest_start_drop_in_has_the_cpu_installer_pin(self):
+        name = '95-pickle-serial-guest-start.conf'
+        path = Path(__file__).resolve().parents[2] / 'hosts/production/systemd/pve-guests.service.d' / name
+        self.assertEqual(c.EXISTING_DROPINS['pve-guests.service'][name], c.sha(path.read_bytes()))
+        before = self.existing_dropins()
+        before['systemd_dropins']['pve-guests.service'][name] = c.sha(path.read_bytes())
+        before['systemd_dropin_metadata']['pve-guests.service'][name] = {
+            'uid': 0, 'gid': 0, 'mode': 0o600, 'nlink': 1}
+        c.permitted_existing_dropins(before)
+
     def test_incoming_requires_unique_running_locked_source_and_exact_config_custody(self):
         vmid = 100002
         source = 'source-example'

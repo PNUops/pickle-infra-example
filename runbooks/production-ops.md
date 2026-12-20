@@ -32,6 +32,28 @@ Gateway health는 proxy 컨테이너에서 실제 bind 주소로 요청해요.
 원복은 자신이 설치한 target timer만 stop/disable하고 새 unit과 config의 선택을 회수해요.
 원본 서비스나 source writer를 다시 켜지 않아요.
 
+
+## nginx 시작 전 reload 증명 소켓 확인
+
+예시 운영 프록시 컨테이너 안에서 적용해요. proxy-agent는 비공개 Unix 소켓으로 nginx가 새
+설정을 읽었는지 확인해요. 비정상 종료 뒤 쓰이지 않는 소켓 파일이 남으면 다음 시작이
+실패할 수 있어요.
+
+1. 대상에서 `/usr/bin/python3`와 `/etc/nginx/pickle.d`의 root 소유권을 확인해요.
+2. `scripts/nginx-proof-prestart.py`를
+   `/usr/local/libexec/pickle/nginx-proof-prestart.py`에 root 소유 0644로 설치해요.
+3. `hosts/production/systemd/nginx.service.d/30-pickle-reload-proof.conf`를
+   `/etc/systemd/system/nginx.service.d/30-pickle-reload-proof.conf`에 root 소유 0644로
+   설치해요. `systemctl daemon-reload` 뒤 `systemctl show nginx -p ExecStartPre`와
+   기존 MainPID를 확인해요.
+4. 부팅 뒤 `systemctl is-active nginx pickle-proxy-agent`, nginx 로그, 외부 HTTPS를
+   확인해요. 정리된 파일이 있었다면 nginx 저널에 기록돼요. 헬퍼가 경로 변경이나 살아
+   있는 리스너를 보고하면 해당 충돌부터 조사해요.
+
+헬퍼는 nginx 서비스 시작에서만 실행돼요. 기존 nginx가 실행 중일 때 설치해도 리스너는
+그대로 동작해요. 되돌리려면 방금 설치한 drop-in을 제거하고 `systemctl daemon-reload`를
+실행한 뒤 헬퍼를 제거해요. 서비스 재기동은 별도 변경으로 다뤄요.
+
 ## Managed VM 포트 포워딩의 실행 설정
 
 신규 포트 할당에는 DB `port_forwarding_enabled=true`와 API의

@@ -289,11 +289,12 @@ bash /usr/local/libexec/example-production-network/apply-production-network.sh \
 
 이 경로는 committed active state(`pending=false`), 현재 owner와 baseline hash, quorum,
 mesh/mark, PVE firewall, guard와 관리 HTTPS를 같은 lock 안에서 다시 확인한 뒤 vendor delay
-helper와 `pvesh --nooutput create /nodes/localhost/startall`을 실행해요. Boot reconcile과 if-up
+helper와 `pvesh --nooutput create /nodes/localhost/startall --max-workers 1`을 실행해요. Boot reconcile과 if-up
 hook은 이 경로를 호출하지 않아요. PVE firewall을 중지하거나 bridge netfilter를 끈 상태에서는
 guest 정책을 검증했다고 볼 수 없으며 신규 guest 시작과 운영 검증을 중단해요.
 Delay helper는 최대 120초, startall은 최대 600초 기다려요. Startall을 호출하기 직전에
-state에 `STARTING`을 기록하고 성공하면 `COMPLETED`로 바꿔요. Timeout이나 오류 뒤에는 일부
+state에 `STARTING`을 기록하고 Proxmox가 기동을 시도한 게스트와 개별 실패를 대조한 뒤
+`COMPLETED`로 바꿔요. Timeout이나 오류 뒤에는 일부
 guest가 이미 시작됐을 수 있으므로 `UNKNOWN`을 남기고 자동 재시도를 거부해요. PVE task와
 각 VM 상태를 확인해 결과를 판정하기 전에는 state를 지우거나 명령을 다시 실행하지 않아요.
 
@@ -301,6 +302,37 @@ Gateway owner 기록은 `/etc/pve/priv/example-production-network-owner.json`이
 일반 부팅은 이 기록과 현재 quorum을 확인하고 해당 owner만 주소와 SNAT를 가져요.
 Standby에서는 IPv6 link-local도 host 관리 경로로 노출되지 않아요. 이 기록은 자동
 장애 감지나 fencing, conntrack 복제를 구현하지 않아요.
+
+## 호스트 부팅에서 게스트 자동 기동 확인
+
+Proxmox 9.2.11의 노드별 `startall`에 `--max-workers 1`을 전달해
+직전 시작 작업이 끝난 뒤 다음 VM이나 CT를 시작해요. 기존 Proxmox 설정에 따라
+시작 순서, 지연 시간, `onboot`와 HA 게스트의 제외를 적용해요.
+CPU 격리 사전 검사가 게스트 기동을 승인해야 해요.
+
+`pve-guests.service`는 기존 종료 처리를 맡아요. 개별 게스트 기동 실패는
+`pickle-pve-guest-start-check.service`에 실패로 남겨서, 먼저 시작된 게스트의
+종료 순서도 유지해요. 부팅 뒤 아래 명령과 각 PVE 작업으로 대조해요.
+
+```bash
+systemctl status pve-guests.service pickle-pve-guest-start-check.service
+journalctl -b -u pve-guests.service -u pickle-pve-guest-start-check.service
+```
+
+배포할 때 `scripts/lib/pve_guest_start.py`를 운영 production-network 런타임
+`lib/` 아래에 root 소유 0644로 설치해요. `hosts/production/systemd/`의 확인
+유닛을 `/etc/systemd/system/`에 0644로 놓고, `pve-guests.service.d/`의 순차
+기동 drop-in을 같은 시스템 경로에 root 소유 0600으로 놓아요. `systemctl
+daemon-reload` 뒤 서비스의 실제 시작·종료 정의와 후기 검사 순서를 읽으세요.
+기동 중인 서비스에서 확인 유닛을 직접 실행하면 아직 해당 부팅 결과가 없을 수
+있어요. 적용을 확인하기 위해 운영 게스트 서비스 전체를 재시작하지 마세요.
+
+운영 네트워크가 커밋된 뒤 이 drop-in을 설치해요. 원복할 때는 drop-in을 먼저
+제거하고 `daemon-reload`한 뒤 공급자 `ExecStart`와 `ExecStop`을 대조해요.
+그 뒤 확인 유닛을 제거하세요. 수동 네트워크 복구 스크립트도 되돌릴 때는
+이전 스크립트를 복원한 뒤 보조 Python 파일을 제거해요. 현재 수동 복구가 이
+파일을 쓰고 있다면 같이 보관해요. CPU 보호 프로그램은 독립적인 보호 rebind
+절차를 따라 갱신해요.
 
 ## PVE 방화벽 API getter 진단
 
