@@ -19,7 +19,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).parent / "lib"))
 sys.dont_write_bytecode = True
-from pve_guest_start import (GUEST_UNIT_PROPERTIES, RETRY_BLOCKED, RETRY_HANDOVER, RETRY_START, START_COMMAND,
+from pve_guest_start import (GUEST_UNIT_PROPERTIES, RETRY_BLOCKED, RETRY_HANDOVER, RETRY_START, RETRY_WAIT, START_COMMAND,
                              parse_unit_properties, retry_decision, stopped_guests)
 from production_network import CHAINS, NetBirdMarkNotReady, firewall_plan, nft_guard_text, parse_netbird_accept_mark, validate_config
 
@@ -38,6 +38,8 @@ MARK_READY_INTERVAL = 0.25
 STARTUP_WAIT_INTERVAL = 1.0
 GUEST_START_DELAY_TIMEOUT = 120
 GUEST_STARTALL_TIMEOUT = 600
+# How long the retry may wait silently after boot before each waiting tick fails its unit.
+GUEST_RETRY_WAIT_ALERT_SECONDS = 1800
 RUNTIME_ENTRY_POINTS = ("production-network.py", "apply-production-network.sh")
 RUNTIME_LIBRARIES = ("production_network.py", "pve_guest_start.py")
 HOOKS = {"raw": ("raw", "PREROUTING"), "mangle": ("mangle", "PREROUTING"),
@@ -659,6 +661,19 @@ def guest_start_retry_decision(state):
     return retry_decision(current_boot_id(), state, guest_unit, network_active, running_guests)
 
 
+def boot_uptime():
+    return float(Path("/proc/uptime").read_text().split()[0])
+
+
+def retry_wait(node, reason):
+    """Wait for the next tick, failing the unit without a record once the wait is long."""
+    print(json.dumps({"host": node, "mode": "auto-start-guests", "action": "wait", "reason": reason}), flush=True)
+    uptime = boot_uptime()
+    if uptime >= GUEST_RETRY_WAIT_ALERT_SECONDS:
+        # Nothing is recorded, so the next tick decides again and may still start.
+        raise RuntimeError(f"automatic guest start still waiting {int(uptime // 60)} minutes after boot: {reason}")
+
+
 def auto_start_guests(config, node, state):
     """Retry the start pve-guests skipped in this boot, at most once per boot.
 
@@ -666,6 +681,9 @@ def auto_start_guests(config, node, state):
     or a no-op raises, so the unit fails and stays failed for the boot.
     """
     action, reason = guest_start_retry_decision(state)
+    if action == RETRY_WAIT:
+        retry_wait(node, reason)
+        return
     print(json.dumps({"host": node, "mode": "auto-start-guests", "action": action, "reason": reason}), flush=True)
     if action == RETRY_BLOCKED:
         raise RuntimeError(f"automatic guest start blocked: {reason}")
@@ -685,8 +703,7 @@ def auto_start_guests(config, node, state):
             # guest was touched. "Network active" only proves one earlier
             # reconcile, and a NetBird flap right after it must not cost the
             # boot its retry.
-            print(json.dumps({"host": node, "mode": "auto-start-guests", "action": "wait",
-                              "reason": f"{type(error).__name__}: {error}"}), flush=True)
+            retry_wait(node, f"{type(error).__name__}: {error}")
             return
         state["guest_start_auto"] = {"status": "FAILED", "boot_id": current_boot_id(),
                                      "failed_at": time.time(), "error_type": type(error).__name__}

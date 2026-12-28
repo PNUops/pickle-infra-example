@@ -9,3 +9,7 @@ Type=oneshot
 ExecStart=/bin/bash /usr/local/libexec/example-production-network/apply-production-network.sh auto-start-guests --config /etc/pickle/production-network.json --apply
 # Lock wait, vendor startup delay (120s), serial startall (600s) and two rounds of network checks.
 TimeoutStartSec=1200
+# The unit has no RemainAfterExit (the timer must be able to start it again),
+# so on exit the default control-group mode would kill any helper the startall
+# workers left in this cgroup. Guests themselves run in their own units.
+KillMode=process

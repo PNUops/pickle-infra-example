@@ -323,13 +323,23 @@ active는 앞선 reconcile 한 번의 성공일 뿐이라 직후 NetBird가 흔�
 끝내요. 이후 주기도 시도 없이 `automatic guest start blocked`로 failed를 유지해요. 운영자가
 원인을 판정하고 아래 수동 경로로 성공하면 다음 주기가 이번 부팅의 `COMPLETED`를 보고
 성공으로 돌아와요. `UNKNOWN`은 이전과 같이 PVE task와 guest 상태를 확인하기 전에는 지우지
-않아요. 다음 부팅에서는 `guest_start_auto`를 보지 않지만 `UNKNOWN`은 계속 차단해요.
+않아요. 다음 부팅에서는 `guest_start_auto`를 보지 않지만 `UNKNOWN`과 `STARTING`은 계속
+차단해요. Startall 도중 정전이나 종료, unit timeout으로 끊기면 `STARTING`이 남으므로 다음
+부팅의 자동 재시도도 같은 판정 전까지 멈춰요.
 
-Network service가 끝내 active가 되지 않거나 준비 검사의 일시 부재가 계속되면 timer는 대기만
-반복하고 failed를 남기지 않아요. 그 경우는 network service 자체의 재시작 실패와 journal의
-`wait` 줄로 확인해요. 반대로 판정 입력을 읽는 단계(`systemctl show`, `pvesh get`)가 실패해도
+Network service가 active가 되지 않거나 준비 검사의 일시 부재가 계속되면 timer는 기록 없이
+대기해요. 부팅 뒤 30분까지는 대기 주기의 unit이 성공으로 끝나고, 그 뒤부터는 대기할 때마다
+`still waiting` 줄과 함께 failed로 끝나요. 기록을 남기지 않으므로 조건이 풀리면 다음 주기에
+그대로 기동해요. 원인은 network service 상태와 journal의 `wait` 이유로 확인해요. 반대로 판정 입력을 읽는 단계(`systemctl show`, `pvesh get`)가 실패해도
 그 주기의 unit은 failed가 되지만 기록을 남기지 않으므로 다음 주기에 다시 판정해요. Failed가
-계속되면 journal의 마지막 줄로 차단인지 판정 오류인지 구분해요. Unit timeout은 1200초예요.
+계속되면 journal의 마지막 줄로 차단인지, 긴 대기인지, 판정 오류인지 구분해요. Unit timeout은
+1200초이고, timer가 다시 시작할 수 있어야 하므로 `RemainAfterExit`를 두지 않는 대신
+`KillMode=process`로 startall 작업이 남긴 보조 프로세스를 종료 시 정리하지 않아요.
+
+Guest를 의도적으로 띄우지 않을 부팅이면 network service가 active가 되기 전에
+`systemctl stop pickle-pve-guest-start-retry.timer`로 그 부팅의 timer만 멈춰요. Enable 상태는
+남으므로 다음 부팅에서는 다시 동작해요. Network가 오래 실패하는 동안 guest를 수동으로
+띄웠다가 다시 멈추면 `HANDED_OVER`가 기록되지 않을 수 있으므로 같은 방법을 써요.
 
 자동이든 수동이든 이 경로로 시작한 guest가 있는 부팅에서는 `pve-guests.service`가 active가
 아니므로, host 종료 때 vendor의 `stopall` 순서 종료가 실행되지 않아요. 그 부팅에서 계획된

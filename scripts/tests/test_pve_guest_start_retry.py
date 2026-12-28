@@ -119,8 +119,9 @@ class RetryDecisionTests(unittest.TestCase):
 
 
 class AutoStartGuestsTests(unittest.TestCase):
-    def run_auto(self, module, state, decision, start_side_effect=None):
+    def run_auto(self, module, state, decision, start_side_effect=None, uptime=300.0):
         with patch.object(module, 'guest_start_retry_decision', return_value=decision), \
+             patch.object(module, 'boot_uptime', return_value=uptime), \
              patch.object(module, 'start_guests', side_effect=start_side_effect) as start, \
              patch.object(module, 'current_boot_id', return_value=BOOT), \
              patch.object(module, 'write_json') as write, \
@@ -140,6 +141,19 @@ class AutoStartGuestsTests(unittest.TestCase):
                 start.assert_not_called()
                 write.assert_not_called()
                 self.assertEqual(json.loads(self.output)["action"], action)
+
+    def test_a_long_wait_fails_the_unit_without_blocking_the_next_tick(self):
+        module = load_script('production-network')
+        state = dict(COMMITTED)
+        with self.assertRaisesRegex(RuntimeError, 'still waiting 30 minutes after boot: network'):
+            self.run_auto(module, state, (guest_start.RETRY_WAIT, "network"),
+                          uptime=module.GUEST_RETRY_WAIT_ALERT_SECONDS)
+        with self.assertRaisesRegex(RuntimeError, 'still waiting 90 minutes after boot: MeshNotReady'):
+            self.run_auto(module, state, (guest_start.RETRY_START, "go"),
+                          module.MeshNotReady("network links not ready: wt0"), uptime=5400.0)
+        self.assertEqual(state, COMMITTED)
+        self.assertEqual(guest_start.retry_decision(BOOT, state, SKIPPED, True, list)[0],
+                         guest_start.RETRY_START)
 
     def test_blocked_decision_fails_the_unit_with_the_reason(self):
         module = load_script('production-network')
@@ -242,6 +256,8 @@ class RetryUnitTests(unittest.TestCase):
         self.assertNotIn('Restart=', service)
         self.assertIn('Type=oneshot', service)
         self.assertIn('TimeoutStartSec=1200', service)
+        self.assertIn('KillMode=process', service)
+        self.assertNotIn('RemainAfterExit=', service)
         self.assertIn('OnBootSec=2min', timer)
         self.assertIn('OnUnitActiveSec=2min', timer)
         self.assertIn('WantedBy=timers.target', timer)
