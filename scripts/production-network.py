@@ -19,7 +19,8 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).parent / "lib"))
 sys.dont_write_bytecode = True
-from pve_guest_start import START_COMMAND, stopped_guests
+from pve_guest_start import (GUEST_UNIT_PROPERTIES, RETRY_BLOCKED, RETRY_HANDOVER, RETRY_START, START_COMMAND,
+                             parse_unit_properties, retry_decision, stopped_guests)
 from production_network import CHAINS, NetBirdMarkNotReady, firewall_plan, nft_guard_text, parse_netbird_accept_mark, validate_config
 
 BASE = Path("/var/lib/example-production-network")
@@ -589,7 +590,7 @@ def current_boot_id():
     return value
 
 
-def start_guests(config, node, state):
+def start_guests(config, node, state, trigger="operator"):
     """Start on-boot guests only after the committed network passes every current check."""
     assert state["phase"] == "active" and not state["pending"], \
         "guest recovery requires a committed active network"
@@ -621,7 +622,7 @@ def start_guests(config, node, state):
             and "ExecMainStartTimestampMonotonic=0" in guest_unit), \
         "pve-guests was not skipped during this boot"
     state["guest_start_recovery"] = {
-        "status": "STARTING", "boot_id": boot_id, "started_at": time.time()}
+        "status": "STARTING", "boot_id": boot_id, "trigger": trigger, "started_at": time.time()}
     write_json(STATE, state)
     try:
         result = run(START_COMMAND, timeout=GUEST_STARTALL_TIMEOUT)
@@ -631,13 +632,68 @@ def start_guests(config, node, state):
     except (RuntimeError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as error:
         state["guest_start_recovery"] = {
             "status": "UNKNOWN", "started_at": state["guest_start_recovery"]["started_at"],
-            "boot_id": boot_id, "failed_at": time.time(), "error_type": type(error).__name__}
+            "boot_id": boot_id, "trigger": trigger, "failed_at": time.time(),
+            "error_type": type(error).__name__}
         write_json(STATE, state)
         raise RuntimeError("guest start outcome is unknown; inspect PVE tasks and guest state before retrying") from error
     state["guest_start_recovery"] = {
         "status": "COMPLETED", "started_at": state["guest_start_recovery"]["started_at"],
-        "boot_id": boot_id, "completed_at": time.time()}
+        "boot_id": boot_id, "trigger": trigger, "completed_at": time.time()}
     write_json(STATE, state)
+
+
+def running_guests():
+    running = []
+    for api_name in ("qemu", "lxc"):
+        rows = json.loads(run(["/usr/bin/pvesh", "get", f"/nodes/localhost/{api_name}",
+                               "--output-format", "json"]).stdout)
+        running.extend(row["vmid"] for row in rows if row["status"] == "running")
+    return sorted(running)
+
+
+def guest_start_retry_decision(state):
+    guest_unit = parse_unit_properties(run(
+        ["systemctl", "show", "pve-guests.service",
+         *[argument for name in GUEST_UNIT_PROPERTIES for argument in ("-p", name)]]).stdout)
+    network_active = run(["systemctl", "is-active", "--quiet", UNIT], check=False).returncode == 0
+    return retry_decision(current_boot_id(), state, guest_unit, network_active, running_guests)
+
+
+def auto_start_guests(config, node, state):
+    """Retry the start pve-guests skipped in this boot, at most once per boot.
+
+    The timer calls this under the operation lock. Anything but a clean start
+    or a no-op raises, so the unit fails and stays failed for the boot.
+    """
+    action, reason = guest_start_retry_decision(state)
+    print(json.dumps({"host": node, "mode": "auto-start-guests", "action": action, "reason": reason}), flush=True)
+    if action == RETRY_BLOCKED:
+        raise RuntimeError(f"automatic guest start blocked: {reason}")
+    if action == RETRY_HANDOVER:
+        state["guest_start_auto"] = {"status": "HANDED_OVER", "boot_id": current_boot_id(),
+                                     "recorded_at": time.time()}
+        write_json(STATE, state)
+    if action != RETRY_START:
+        return
+    try:
+        start_guests(config, node, state, trigger="timer")
+    except Exception as error:
+        recovery = state.get("guest_start_recovery") or {}
+        if isinstance(error, (StartupNotReady, NetBirdMarkNotReady)) and \
+                recovery.get("status") in (None, "COMPLETED"):
+            # The readiness checks raise these before STARTING is written, so no
+            # guest was touched. "Network active" only proves one earlier
+            # reconcile, and a NetBird flap right after it must not cost the
+            # boot its retry.
+            print(json.dumps({"host": node, "mode": "auto-start-guests", "action": "wait",
+                              "reason": f"{type(error).__name__}: {error}"}), flush=True)
+            return
+        state["guest_start_auto"] = {"status": "FAILED", "boot_id": current_boot_id(),
+                                     "failed_at": time.time(), "error_type": type(error).__name__}
+        write_json(STATE, state)
+        raise RuntimeError(f"automatic guest start failed and will not retry during this boot: {error}") from error
+    print(json.dumps({"host": node, "mode": "auto-start-guests", "action": "completed",
+                      "boot_id": state["guest_start_recovery"]["boot_id"]}), flush=True)
 
 
 def validate_startup_wait(mode, seconds, installed, systemd_invocation):
@@ -649,7 +705,7 @@ def validate_startup_wait(mode, seconds, installed, systemd_invocation):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", nargs="?", default="check", choices=("check", "prepare", "activate", "reconcile", "start-guests", "status", "selfcheck", "commit", "rollback"))
+    parser.add_argument("mode", nargs="?", default="check", choices=("check", "prepare", "activate", "reconcile", "start-guests", "auto-start-guests", "status", "selfcheck", "commit", "rollback"))
     default_config = CONFIG if Path(__file__).parent == RUNTIME else Path(__file__).parents[1] / "hosts/production/network.json"
     parser.add_argument("--config", type=Path, default=default_config)
     parser.add_argument("--backup-dir", type=Path)
@@ -698,6 +754,10 @@ def main():
             assert profile["mtu"] == 1280, "unexpected starting MTU"
             assert sysctl("net.ipv4.ip_forward") == sysctl("net.ipv6.conf.all.forwarding") == "0"
         print(json.dumps({"host": node, "mode": args.mode, "mesh_profile": profile, "accept_mark": mark, "apply": args.apply}))
+    if args.mode == "auto-start-guests" and not args.apply:
+        action, reason = guest_start_retry_decision(state)
+        print(json.dumps({"host": node, "mode": args.mode, "apply": False, "action": action, "reason": reason}))
+        return
     if not args.apply:
         if args.mode not in ("check", "prepare", "activate"):
             print(json.dumps({"host": node, "mode": args.mode, "apply": False, "state": state}))
@@ -780,6 +840,8 @@ def main():
     elif args.mode == "start-guests":
         assert state, "node is not prepared"
         start_guests(config, node, state)
+    elif args.mode == "auto-start-guests":
+        auto_start_guests(config, node, state)
     elif args.mode == "commit":
         assert state and state["phase"] == "active" and args.proof
         proof = json.loads(args.proof.read_text())

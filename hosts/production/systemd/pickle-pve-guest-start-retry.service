@@ -1,0 +1,11 @@
+[Unit]
+Description=Retry a production guest start that pve-guests skipped during this boot
+# No Requires or Wants: a dependency failure here would hide the retry exactly
+# when it is needed. After= only lets a queued guest or network start finish first.
+After=pve-guests.service example-production-network.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /usr/local/libexec/example-production-network/apply-production-network.sh auto-start-guests --config /etc/pickle/production-network.json --apply
+# Lock wait, vendor startup delay (120s), serial startall (600s) and two rounds of network checks.
+TimeoutStartSec=1200
