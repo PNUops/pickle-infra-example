@@ -360,11 +360,17 @@ network와 같은 순차 기동 drop-in을 쓰고, 기동 대상은 각 node의 
 config 경로가 기본값인지 확인해요. 다르면 retry service에도 같은 경로를 쓰는 drop-in을
 두고 설치해요.
 
-1. 설치된 runtime의 `production-network.py`와 `lib/pve_guest_start.py`를 날짜를 붙인
-   백업 폴더에 복사하고 레포 이전 버전과 비교해요. 예상 밖 차이가 있으면 멈춰요.
-2. `scripts/production-network.py`를 runtime의 `production-network.py`에 root 소유 0755로,
-   `scripts/lib/pve_guest_start.py`를 runtime `lib/pve_guest_start.py`에 root 소유 0644로
-   설치해요.
+1. 설치된 runtime의 `production-network.py`, `lib/production_network.py`,
+   `lib/pve_guest_start.py`를 날짜를 붙인 백업 폴더에 복사하고 레포 이전 버전과 비교해요.
+   예상 밖 차이가 있으면 멈춰요. `lib/production_network.py`가 레포와 다르면 레포 버전으로
+   그 node의 config와 state에 대해 `firewall_plan`과 guard가 그대로인지 먼저 확인해요.
+2. Library를 먼저 바꿔요. `scripts/lib/pve_guest_start.py`와 `scripts/lib/production_network.py`를
+   runtime `lib/`에 root 소유 0644로, 그다음 `scripts/production-network.py`를 runtime의
+   `production-network.py`에 root 소유 0755로 설치해요. 새 entry point는 library의 새 이름을
+   import하므로 순서가 반대면 그사이 boot reconcile이나 if-up hook이 import 오류로 실패해요.
+   각 파일은 같은 폴더의 임시 파일에 쓴 뒤 rename으로 바꿔요. 스크립트만 복사하고
+   `hosts/production/network.json`은 복사하지 않아요. 운영 config는 레포 예시에 없는 키를 갖고
+   있어 바꾸면 모든 mode가 `config == state["config"]` 검사에서 멈춰요.
 3. `hosts/production/systemd/pickle-pve-guest-start-retry.service`와 `.timer`를
    `/etc/systemd/system/`에 root 소유 0644로 놓고 `systemctl daemon-reload`를 실행해요.
 4. 위 `--apply` 없는 판정을 먼저 읽어요. 이미 guest가 수동 기동된 부팅이면 `handover`여야
@@ -374,7 +380,7 @@ config 경로가 기본값인지 확인해요. 다르면 retry service에도 같
 
 되돌릴 때는 `systemctl disable --now pickle-pve-guest-start-retry.timer`로 timer를 먼저 멈추고
 service가 실행 중이 아닌지 확인해요. 두 unit 파일을 지우고 `systemctl daemon-reload`를 실행한
-뒤, 필요하면 1단계 백업으로 runtime 두 파일을 복원해요. State의 `guest_start_auto`와
+뒤, 필요하면 1단계 백업으로 runtime 세 파일을 entry point 먼저 복원해요. State의 `guest_start_auto`와
 `trigger`는 이전 코드가 읽지 않으므로 그대로 둬도 돼요. 이후에는 이전 정책대로 운영자가
 아래 수동 경로를 실행해요.
 
