@@ -278,9 +278,116 @@ Network unit의 첫 실행이 실패하면 `pve-guests.service`의 dependency jo
 network unit의 뒤늦은 재시작 성공이 그 job을 다시 실행하지 않아요. Vendor unit은
 `RefuseManualStart=true`이므로 `systemctl start pve-guests`를 복구 절차로 사용하지 않아요.
 
-Bounded wait가 끝나거나 fatal 검사가 실패하면 guest 자동 시작은 중단된 채로 둬요. 이후
-network가 정상이어도 자동으로 guest를 시작하지 않아요. 운영자가 원래 owner를 fence하고
-복구 실행 주체가 하나임을 확인한 뒤 다음 명시 경로를 사용해요.
+NetBird link를 기다리는 network unit이 한 시간 넘게 재시작을 반복한 뒤에야 성공하면,
+그동안 `pve-guests.service`는 다시 실행되지 않고 guest는 운영자가 알아챌 때까지 멈춰 있어요.
+
+### 건너뛴 guest 기동의 자동 재시도
+
+이전 정책은 bounded wait가 끝나거나 fatal 검사가 실패하면 guest 자동 시작을 중단된 채로
+두고, network가 정상이 되어도 운영자가 아래 `start-guests`를 직접 실행할 때까지 기다리는
+것이었어요. 사람이 알아채기를 기다리는 비용이 더 크므로 이제
+`pickle-pve-guest-start-retry.timer`가 부팅 2분 뒤부터 2분마다 같은 `start-guests` 경로를 한 번
+시도해요. 정상 부팅에서 `pve-guests`가 하던 일을 늦게 하는 것이며, 안전 검사는 하나도 빼지
+않아요.
+
+Timer가 부르는 `auto-start-guests` 모드는 다른 적용 명령과 같은 lock을 잡은 뒤 아래 순서로
+판정해요. 판정 결과는 journal에 JSON 한 줄로 남아요.
+
+| 조건 | 결과 | Unit |
+| --- | --- | --- |
+| `pve-guests.service`가 loaded가 아님 | 차단 | failed |
+| 이번 부팅에 `pve-guests` ExecStart가 실행됨(`ExecMainStartTimestampMonotonic`≠0) | 아무것도 안 함 | 성공 |
+| `pve-guests`가 activating | 다음 주기 대기 | 성공 |
+| `pve-guests`가 inactive 외 상태인데 ExecStart를 실행한 적 없음 | 차단 | failed |
+| state 없음, 또는 committed active(`phase=active`, `pending=false`)가 아님 | 차단 | failed |
+| `guest_start_recovery`가 이번 부팅의 `COMPLETED` | 아무것도 안 함 | 성공 |
+| `guest_start_auto`가 이번 부팅의 `FAILED` | 차단(재시도 없음) | failed |
+| `guest_start_recovery`가 `STARTING`이나 `UNKNOWN`(부팅 무관), boot id 없음, 알 수 없는 상태 | 차단 | failed |
+| `guest_start_auto`가 이번 부팅의 `HANDED_OVER` | 아무것도 안 함 | 성공 |
+| `example-production-network.service`가 active가 아님 | 다음 주기 대기 | 성공 |
+| 이 node에 running guest가 하나라도 있음(운영자 수동 기동) | `HANDED_OVER` 기록, 이후 이 부팅은 아무것도 안 함 | 성공 |
+| 그 밖의 경우 | `start-guests` 실행 | 결과에 따름 |
+
+기동은 수동 경로와 같은 `start_guests`를 쓰므로 committed state, owner, baseline hash,
+quorum, mesh/mark, PVE firewall, guard와 관리 HTTPS를 delay helper 앞뒤로 다시 검사하고
+`STARTING`/`COMPLETED`/`UNKNOWN`을 기록해요. 기록에는 `trigger`가 `timer`나 `operator`로 남아요.
+성공하면 이번 부팅의 `COMPLETED` 때문에 이후 주기는 아무것도 하지 않아요. 운영자가
+`pct start`나 `qm start`로 먼저 guest를 띄웠다면 timer는 이번 boot id의 `guest_start_auto`
+`HANDED_OVER`를 남기고 물러나요. 어느 경우든 운영자가 나중에 의도적으로 멈춘 guest를 같은
+부팅 안에서 다시 시작하지 않아요.
+
+`STARTING`을 쓰기 전의 준비 검사가 quorum, mesh, NetBird mark, PVE firewall의 일시 부재로
+실패하면 guest를 건드리지 않은 것이므로 기록 없이 다음 주기를 기다려요. Network unit의
+active는 앞선 reconcile 한 번의 성공일 뿐이라 직후 NetBird가 흔들릴 수 있기 때문이에요.
+그 밖의 fatal 검사 실패나 `UNKNOWN`처럼 기동이 실패하면 state에 이번 boot id의 `guest_start_auto` `FAILED`를 남기고 unit을 failed로
+끝내요. 이후 주기도 시도 없이 `automatic guest start blocked`로 failed를 유지해요. 운영자가
+원인을 판정하고 아래 수동 경로로 성공하면 다음 주기가 이번 부팅의 `COMPLETED`를 보고
+성공으로 돌아와요. `UNKNOWN`은 이전과 같이 PVE task와 guest 상태를 확인하기 전에는 지우지
+않아요. 다음 부팅에서는 `guest_start_auto`를 보지 않지만 `UNKNOWN`과 `STARTING`은 계속
+차단해요. Startall 도중 정전이나 종료, unit timeout으로 끊기면 `STARTING`이 남으므로 다음
+부팅의 자동 재시도도 같은 판정 전까지 멈춰요.
+
+Network service가 active가 되지 않거나 준비 검사의 일시 부재가 계속되면 timer는 기록 없이
+대기해요. 부팅 뒤 30분까지는 대기 주기의 unit이 성공으로 끝나고, 그 뒤부터는 대기할 때마다
+`still waiting` 줄과 함께 failed로 끝나요. 기록을 남기지 않으므로 조건이 풀리면 다음 주기에
+그대로 기동해요. 원인은 network service 상태와 journal의 `wait` 이유로 확인해요. 반대로 판정 입력을 읽는 단계(`systemctl show`, `pvesh get`)가 실패해도
+그 주기의 unit은 failed가 되지만 기록을 남기지 않으므로 다음 주기에 다시 판정해요. Failed가
+계속되면 journal의 마지막 줄로 차단인지, 긴 대기인지, 판정 오류인지 구분해요. Unit timeout은
+1200초이고, timer가 다시 시작할 수 있어야 하므로 `RemainAfterExit`를 두지 않는 대신
+`KillMode=process`로 startall 작업이 남긴 보조 프로세스를 종료 시 정리하지 않아요.
+
+Guest를 의도적으로 띄우지 않을 부팅이면 network service가 active가 되기 전에
+`systemctl stop pickle-pve-guest-start-retry.timer`로 그 부팅의 timer만 멈춰요. Enable 상태는
+남으므로 다음 부팅에서는 다시 동작해요. Network가 오래 실패하는 동안 guest를 수동으로
+띄웠다가 다시 멈추면 `HANDED_OVER`가 기록되지 않을 수 있으므로 같은 방법을 써요.
+
+자동이든 수동이든 이 경로로 시작한 guest가 있는 부팅에서는 `pve-guests.service`가 active가
+아니므로, host 종료 때 vendor의 `stopall` 순서 종료가 실행되지 않아요. 그 부팅에서 계획된
+재부팅을 할 때는 guest를 먼저 순서대로 직접 종료해요.
+
+```bash
+systemctl status pickle-pve-guest-start-retry.timer pickle-pve-guest-start-retry.service
+journalctl -b -u pickle-pve-guest-start-retry.service
+bash /usr/local/libexec/example-production-network/apply-production-network.sh \
+  auto-start-guests --config /etc/pickle/production-network.json
+```
+
+마지막 명령은 `--apply` 없이 실행해 lock과 쓰기 없이 지금 판정만 출력해요.
+
+설치는 pve-node-2와 pve-node-3에 같은 파일로 해요. 두 node 모두 committed production
+network와 같은 순차 기동 drop-in을 쓰고, 기동 대상은 각 node의 `localhost` guest뿐이에요.
+먼저 `systemctl cat example-production-network.service`의 마지막 `ExecStart`를 읽어 runtime과
+config 경로가 기본값인지 확인해요. 다르면 retry service에도 같은 경로를 쓰는 drop-in을
+두고 설치해요.
+
+1. 설치된 runtime의 `production-network.py`, `lib/production_network.py`,
+   `lib/pve_guest_start.py`를 날짜를 붙인 백업 폴더에 복사하고 레포 이전 버전과 비교해요.
+   예상 밖 차이가 있으면 멈춰요. `lib/production_network.py`가 레포와 다르면 레포 버전으로
+   그 node의 config와 state에 대해 `firewall_plan`과 guard가 그대로인지 먼저 확인해요.
+2. Library를 먼저 바꿔요. `scripts/lib/pve_guest_start.py`와 `scripts/lib/production_network.py`를
+   runtime `lib/`에 root 소유 0644로, 그다음 `scripts/production-network.py`를 runtime의
+   `production-network.py`에 root 소유 0755로 설치해요. 새 entry point는 library의 새 이름을
+   import하므로 순서가 반대면 그사이 boot reconcile이나 if-up hook이 import 오류로 실패해요.
+   각 파일은 같은 폴더의 임시 파일에 쓴 뒤 rename으로 바꿔요. 스크립트만 복사하고
+   `hosts/production/network.json`은 복사하지 않아요. 운영 config는 레포 예시에 없는 키를 갖고
+   있어 바꾸면 모든 mode가 `config == state["config"]` 검사에서 멈춰요.
+3. `hosts/production/systemd/pickle-pve-guest-start-retry.service`와 `.timer`를
+   `/etc/systemd/system/`에 root 소유 0644로 놓고 `systemctl daemon-reload`를 실행해요.
+4. 위 `--apply` 없는 판정을 먼저 읽어요. 이미 guest가 수동 기동된 부팅이면 `handover`여야
+   해요. 첫 timer 실행이 이를 `HANDED_OVER`로 기록해요. `start`가 나오면 그 node의 guest를 지금 시작해도 되는지 확인한 뒤 진행해요.
+5. `systemctl enable --now pickle-pve-guest-start-retry.timer` 뒤 첫 실행의 journal과
+   `systemctl list-timers pickle-pve-guest-start-retry.timer`를 확인해요.
+
+되돌릴 때는 `systemctl disable --now pickle-pve-guest-start-retry.timer`로 timer를 먼저 멈추고
+service가 실행 중이 아닌지 확인해요. 두 unit 파일을 지우고 `systemctl daemon-reload`를 실행한
+뒤, 필요하면 1단계 백업으로 runtime 세 파일을 entry point 먼저 복원해요. State의 `guest_start_auto`와
+`trigger`는 이전 코드가 읽지 않으므로 그대로 둬도 돼요. 이후에는 이전 정책대로 운영자가
+아래 수동 경로를 실행해요.
+
+### 수동 기동 경로
+
+자동 재시도가 차단됐거나 timer를 되돌린 경우, 운영자가 원래 owner를 fence하고 복구 실행
+주체가 하나임을 확인한 뒤 다음 명시 경로를 사용해요.
 
 ```bash
 bash /usr/local/libexec/example-production-network/apply-production-network.sh \
